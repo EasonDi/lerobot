@@ -226,6 +226,55 @@ class XVLAAdamWConfig(OptimizerConfig):
         )
 
 
+@OptimizerConfig.register_subclass("pi05-adamw")
+@dataclass
+class PI05AdamWConfig(OptimizerConfig):
+    """AdamW with optional lower learning rate for the VLM language tower during subtask training."""
+
+    lr: float = 2.5e-5
+    language_lr: float | None = None
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-8
+    weight_decay: float = 0.01
+    grad_clip_norm: float = 1.0
+
+    def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
+        assert isinstance(params, dict), "PI05AdamWConfig requires dict(model.named_parameters())."
+
+        language_group: list[torch.nn.Parameter] = []
+        lm_head_group: list[torch.nn.Parameter] = []
+        action_expert_group: list[torch.nn.Parameter] = []
+        other_group: list[torch.nn.Parameter] = []
+
+        language_lr = self.language_lr if self.language_lr is not None else self.lr
+
+        for name, param in params.items():
+            if not param.requires_grad:
+                continue
+            if "lm_head" in name:
+                lm_head_group.append(param)
+            elif "paligemma" in name and "language_model" in name:
+                language_group.append(param)
+            elif "gemma_expert" in name:
+                action_expert_group.append(param)
+            else:
+                other_group.append(param)
+
+        param_groups: list[dict[str, Any]] = [
+            {"params": language_group, "lr": language_lr, "weight_decay": self.weight_decay, "name": "language"},
+            {"params": lm_head_group, "lr": language_lr, "weight_decay": self.weight_decay, "name": "lm_head"},
+            {"params": action_expert_group, "lr": self.lr, "weight_decay": self.weight_decay, "name": "action_expert"},
+            {"params": other_group, "lr": self.lr, "weight_decay": self.weight_decay, "name": "other"},
+        ]
+        param_groups = [g for g in param_groups if len(g["params"]) > 0]
+
+        return torch.optim.AdamW(
+            param_groups,
+            betas=self.betas,
+            eps=self.eps,
+        )
+
+
 @OptimizerConfig.register_subclass("multi_adam")
 @dataclass
 class MultiAdamConfig(OptimizerConfig):

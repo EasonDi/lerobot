@@ -15,7 +15,7 @@
 # limitations under the License.
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -40,12 +40,23 @@ from lerobot.processor import (
 )
 from lerobot.types import EnvTransition, TransitionKey
 from lerobot.utils.constants import (
+    OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_TOKEN_AR_MASK,
+    OBS_LANGUAGE_TOKEN_LOSS_MASK,
+    OBS_LANGUAGE_TOKENS,
     OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
+    SUBTASK,
 )
+from lerobot.utils.import_utils import _transformers_available
 
 from .configuration_pi05 import PI05Config
+
+if _transformers_available:
+    from transformers import AutoTokenizer
+else:
+    AutoTokenizer = None
 
 
 @ProcessorStepRegistry.register(name="pi05_prepare_state_tokenizer_processor_step")
@@ -68,12 +79,11 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         if tasks is None:
             raise ValueError("No task found in complementary data")
 
-        # TODO: check if this necessary
         state = deepcopy(state)
 
-        # State should already be normalized to [-1, 1] by the NormalizerProcessorStep that runs before this step
-        # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
         state_np = state.cpu().numpy()
+        if state_np.ndim == 1:
+            state_np = state_np[None, :]
         discretized_states = np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
 
         full_prompts = []
@@ -84,16 +94,177 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
             full_prompts.append(full_prompt)
 
         transition[TransitionKey.COMPLEMENTARY_DATA][self.task_key] = full_prompts
-        # Normalize state to [-1, 1] range if needed (assuming it's already normalized by normalizer processor step!!)
-        # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
         return transition
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
-        """
-        This step does not alter the feature definitions.
-        """
+        return features
+
+
+@ProcessorStepRegistry.register(name="pi05_subtask_tokenizer_processor_step")
+@dataclass
+class Pi05SubtaskTokenizerProcessorStep(ProcessorStep):
+    """Tokenize pi05 prompts with optional subtask postfix and attention / loss masks."""
+
+    tokenizer_name: str = "google/paligemma-3b-pt-224"
+    max_length: int = 200
+    task_key: str = "task"
+    subtask_key: str = SUBTASK
+    enable_subtask_loss: bool = False
+    padding_side: str = "right"
+    padding: str = "max_length"
+    input_tokenizer: Any = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if not _transformers_available:
+            raise ImportError("transformers is required for Pi05SubtaskTokenizerProcessorStep")
+        if AutoTokenizer is None:
+            raise ImportError("AutoTokenizer is not available")
+        self.input_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+
+    def _tokenize_text(self, texts: list[str]) -> dict[str, torch.Tensor]:
+        return self.input_tokenizer(
+            texts,
+            max_length=self.max_length,
+            padding_side=self.padding_side,
+            padding=self.padding,
+            truncation=True,
+            return_tensors="pt",
+        )
+
+    def _get_subtasks(self, transition: EnvTransition) -> list[str] | None:
+        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None:
+            return None
+        subtask = complementary_data.get(self.subtask_key)
+        if subtask is None:
+            return None
+        if isinstance(subtask, str):
+            return [subtask]
+        if isinstance(subtask, list) and all(isinstance(t, str) for t in subtask):
+            return subtask
+        return None
+
+    def _get_token_char_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Character spans per token for *text* (same truncation settings as batch tokenization)."""
+        enc = self.input_tokenizer(
+            text,
+            add_special_tokens=True,
+            truncation=True,
+            max_length=self.max_length,
+            return_offsets_mapping=True,
+        )
+        offsets = enc["offset_mapping"]
+        if isinstance(offsets, torch.Tensor):
+            return [(int(s), int(e)) for s, e in offsets.tolist()]
+        if offsets and isinstance(offsets[0], (list, tuple)):
+            return [(int(s), int(e)) for s, e in offsets[0]]
+        return [(int(s), int(e)) for s, e in offsets]
+
+    def _build_training_masks(
+        self, prefix: str, subtask: str, input_ids: list[int], attention_mask: list[int]
+    ) -> tuple[list[int], list[int]]:
+        """Build AR / CE masks using character offsets (robust to BPE merge across prefix/subtask)."""
+        full_text = prefix + subtask.strip() + "\n"
+        prefix_char_end = len(prefix)
+        subtask_char_end = len(full_text)
+        offsets = self._get_token_char_offsets(full_text)
+
+        seq_len = len(input_ids)
+        ar_mask = [0] * seq_len
+        loss_mask = [False] * seq_len
+        for idx in range(seq_len):
+            if attention_mask[idx] == 0:
+                ar_mask[idx] = 0
+                loss_mask[idx] = False
+                continue
+            if idx >= len(offsets):
+                ar_mask[idx] = 1
+                loss_mask[idx] = False
+                continue
+
+            start, end = offsets[idx]
+            if start == end == 0 and idx == 0:
+                ar_mask[idx] = 0
+                loss_mask[idx] = False
+                continue
+            if end <= prefix_char_end:
+                ar_mask[idx] = 0
+                loss_mask[idx] = False
+            else:
+                ar_mask[idx] = 1
+                if start >= prefix_char_end and start < subtask_char_end:
+                    loss_mask[idx] = True
+                elif start < prefix_char_end < end:
+                    loss_mask[idx] = end > prefix_char_end
+                else:
+                    loss_mask[idx] = False
+        return ar_mask, loss_mask
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        transition = transition.copy()
+        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None:
+            raise ValueError("Complementary data is required for Pi05SubtaskTokenizerProcessorStep")
+
+        prefixes = complementary_data.get(self.task_key)
+        if prefixes is None:
+            raise ValueError("No task/prefix prompts found in complementary data")
+
+        subtasks = self._get_subtasks(transition)
+        has_action = transition.get(TransitionKey.ACTION) is not None
+        if self.enable_subtask_loss and has_action and subtasks is None:
+            raise ValueError(
+                f"PI05 subtask training requires '{self.subtask_key}' in complementary data, "
+                "but it was missing from this batch."
+            )
+        is_training_sample = self.enable_subtask_loss and subtasks is not None and has_action
+
+        full_prompts: list[str] = []
+        ar_masks_batch: list[list[int]] = []
+        loss_masks_batch: list[list[bool]] = []
+
+        for i, prefix in enumerate(prefixes):
+            if is_training_sample:
+                subtask_text = subtasks[i].strip()
+                full_prompt = prefix + subtask_text + "\n"
+                full_prompts.append(full_prompt)
+            else:
+                full_prompts.append(prefix)
+
+        tokenized = self._tokenize_text(full_prompts)
+        input_ids = tokenized["input_ids"]
+        attention_mask = tokenized["attention_mask"]
+
+        if is_training_sample:
+            for i, prefix in enumerate(prefixes):
+                ids_list = input_ids[i].tolist()
+                attn_list = attention_mask[i].tolist()
+                ar_mask, loss_mask = self._build_training_masks(
+                    prefix, subtasks[i], ids_list, attn_list
+                )
+                ar_masks_batch.append(ar_mask)
+                loss_masks_batch.append(loss_mask)
+        else:
+            zeros = [0] * self.max_length
+            falses = [False] * self.max_length
+            for _ in prefixes:
+                ar_masks_batch.append(zeros)
+                loss_masks_batch.append(falses)
+
+        observation = dict(transition.get(TransitionKey.OBSERVATION) or {})
+        observation[OBS_LANGUAGE_TOKENS] = input_ids
+        observation[OBS_LANGUAGE_ATTENTION_MASK] = attention_mask.to(dtype=torch.bool)
+        observation[OBS_LANGUAGE_TOKEN_AR_MASK] = torch.tensor(ar_masks_batch, dtype=torch.int32)
+        observation[OBS_LANGUAGE_TOKEN_LOSS_MASK] = torch.tensor(loss_masks_batch, dtype=torch.bool)
+
+        transition[TransitionKey.OBSERVATION] = observation
+        return transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         return features
 
 
@@ -105,28 +276,7 @@ def make_pi05_pre_post_processors(
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
     """
-    Constructs pre-processor and post-processor pipelines for the PI0 policy.
-
-    The pre-processing pipeline prepares input data for the model by:
-    1. Renaming features to match pretrained configurations.
-    2. Normalizing input and output features based on dataset statistics.
-    3. Adding a batch dimension.
-    4. Appending a newline character to the task description for tokenizer compatibility.
-    5. Tokenizing the text prompt using the PaliGemma tokenizer.
-    6. Moving all data to the specified device.
-
-    The post-processing pipeline handles the model's output by:
-    1. Moving data to the CPU.
-    2. Unnormalizing the output features to their original scale.
-
-    Args:
-        config: The configuration object for the PI0 policy.
-        dataset_stats: A dictionary of statistics for normalization.
-        preprocessor_kwargs: Additional arguments for the pre-processor pipeline.
-        postprocessor_kwargs: Additional arguments for the post-processor pipeline.
-
-    Returns:
-        A tuple containing the configured pre-processor and post-processor pipelines.
+    Constructs pre-processor and post-processor pipelines for the PI05 policy.
     """
 
     relative_step = RelativeActionsProcessorStep(
@@ -135,25 +285,31 @@ def make_pi05_pre_post_processors(
         action_names=getattr(config, "action_feature_names", None),
     )
 
-    # OpenPI order: raw → relative → normalize → model → unnormalize → absolute
+    if config.enable_subtask_loss or config.hierarchical_inference:
+        tokenizer_step: ProcessorStep = Pi05SubtaskTokenizerProcessorStep(
+            max_length=config.tokenizer_max_length,
+            enable_subtask_loss=config.enable_subtask_loss,
+            subtask_key=config.subtask_key,
+        )
+    else:
+        tokenizer_step = TokenizerProcessorStep(
+            tokenizer_name="google/paligemma-3b-pt-224",
+            max_length=config.tokenizer_max_length,
+            padding_side="right",
+            padding="max_length",
+        )
+
     input_steps: list[ProcessorStep] = [
-        RenameObservationsProcessorStep(rename_map={}),  # To mimic the same processor as pretrained one
+        RenameObservationsProcessorStep(rename_map={}),
         AddBatchDimensionProcessorStep(),
         relative_step,
-        # NOTE: NormalizerProcessorStep MUST come before Pi05PrepareStateTokenizerProcessorStep
-        # because the tokenizer step expects normalized state in [-1, 1] range for discretization
         NormalizerProcessorStep(
             features={**config.input_features, **config.output_features},
             norm_map=config.normalization_mapping,
             stats=dataset_stats,
         ),
         Pi05PrepareStateTokenizerProcessorStep(max_state_dim=config.max_state_dim),
-        TokenizerProcessorStep(
-            tokenizer_name="google/paligemma-3b-pt-224",
-            max_length=config.tokenizer_max_length,
-            padding_side="right",
-            padding="max_length",
-        ),
+        tokenizer_step,
         DeviceProcessorStep(device=config.device),
     ]
 

@@ -18,6 +18,7 @@ from .optimizers import (
     MultiAdamConfig as MultiAdamConfig,
     OptimizerConfig as OptimizerConfig,
     SGDConfig as SGDConfig,
+    PI05AdamWConfig as PI05AdamWConfig,
     XVLAAdamWConfig as XVLAAdamWConfig,
     load_optimizer_state,
     save_optimizer_state,
@@ -42,6 +43,7 @@ __all__ = [
     "MultiAdamConfig",
     "OptimizerConfig",
     "SGDConfig",
+    "PI05AdamWConfig",
     "XVLAAdamWConfig",
     # Scheduler configs
     "CosineDecayWithWarmupSchedulerConfig",

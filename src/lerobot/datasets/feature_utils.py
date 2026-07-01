@@ -40,6 +40,11 @@ from .utils import (
 )
 
 
+def subtask_column_feature() -> dict:
+    """LeRobot feature spec for per-frame subtask text labels."""
+    return {"dtype": "string", "shape": (1,), "names": None}
+
+
 def get_hf_features_from_features(features: dict) -> datasets.Features:
     """Convert a LeRobot features dictionary to a `datasets.Features` object.
 

@@ -509,6 +509,18 @@ def make_policy(
     if ds_meta is not None:
         kwargs["dataset_meta"] = ds_meta
 
+    if cfg.type == "pi05":
+        from lerobot.policies.pi05.configuration_pi05 import PI05Config
+        from lerobot.policies.pi05.subtask_config_utils import (
+            apply_pi05_subtask_dataset_defaults,
+            warn_pi05_subtask_config_mismatch,
+        )
+
+        if isinstance(cfg, PI05Config) and ds_meta is not None:
+            apply_pi05_subtask_dataset_defaults(cfg, ds_meta)
+        if isinstance(cfg, PI05Config) and cfg.pretrained_path:
+            warn_pi05_subtask_config_mismatch(cfg, cfg.pretrained_path)
+
     if not cfg.pretrained_path and cfg.use_peft:
         raise ValueError(
             "Instantiating a policy with `use_peft=True` without a checkpoint is not supported since that requires "

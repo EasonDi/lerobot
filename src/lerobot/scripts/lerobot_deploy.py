@@ -224,17 +224,18 @@ def _inference_worker(
                 robot_type=robot_type,
             )
             action = make_robot_action(action_values, dataset_features)
+            predicted_subtask = getattr(policy, "last_predicted_subtask", None)
             with latest_action_lock:
                 latest_action_ref["action"] = action
             ok_count += 1
-            # Always-on diagnostic (warning level): policy tensor + dict + obs summary (throttled).
             if ok_count <= 8 or ok_count % 30 == 0:
                 action_names = (dataset_features.get(ACTION) or {}).get("names")
                 logging.warning(
-                    "Deploy[inference_ok n=%d] task=%r robot_type=%r dataset_action.names=%s "
-                    "raw_action_tensor=%s policy_action_dict=%s obs_frame=%s",
+                    "Deploy[inference_ok n=%d] task=%r predicted_subtask=%r robot_type=%r "
+                    "dataset_action.names=%s raw_action_tensor=%s policy_action_dict=%s obs_frame=%s",
                     ok_count,
                     single_task,
+                    predicted_subtask,
                     robot_type,
                     action_names,
                     _deploy_summarize_array_or_tensor(action_values),

@@ -163,6 +163,11 @@ class AddBatchDimensionComplementaryDataStep(ComplementaryDataProcessorStep):
             if isinstance(task_value, str):
                 complementary_data["task"] = [task_value]
 
+        if "subtask" in complementary_data:
+            subtask_value = complementary_data["subtask"]
+            if isinstance(subtask_value, str):
+                complementary_data["subtask"] = [subtask_value]
+
         # Process index field - add batch dim if 0D
         if "index" in complementary_data:
             index_value = complementary_data["index"]

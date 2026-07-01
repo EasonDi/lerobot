@@ -136,6 +136,42 @@ lerobot-train \
     ...
 ```
 
+## Subtask auxiliary loss (Ego-Pi style)
+
+For robot datasets with per-frame subtask labels, π₀.₅ can be fine-tuned with an auxiliary language-modeling loss on the subtask text while keeping the pretrained VLM weights (`lerobot/pi05_base`).
+
+- **`task`**: episode-level instruction (e.g. `"box the block"`).
+- **`subtask`**: per-frame label (e.g. `"open the box"`). During recording, switch subtasks with number keys `1`/`2`/`3` in any order.
+
+Training prompt format:
+
+```text
+Task: {task}, State: {state};
+Action: {subtask}
+```
+
+Record with subtask labels (CRP arm example):
+
+```bash
+python -m lerobot.scripts.crp_record_omy_ee_inc \
+    --dataset.single_task="box the block" \
+    --dataset.subtask_list='["open the box", "pick up the block", "place block inside box"]' \
+    ...
+```
+
+Train:
+
+```bash
+lerobot-train \
+    --dataset.repo_id=your_dataset \
+    --policy.type=pi05 \
+    --policy.pretrained_path=lerobot/pi05_base \
+    --policy.enable_subtask_loss=true \
+    --policy.subtask_loss_weight=1.0
+```
+
+At inference, only pass the high-level `task`; the policy autoregressively predicts a subtask, then runs flow-matching for actions. Deploy logs `predicted_subtask` when `--policy.enable_subtask_loss=true`.
+
 ## Performance Results
 
 ### Libero Benchmark Results

@@ -305,6 +305,9 @@ class OMYL100(Teleoperator):
         roll, pitch, yaw = R_scipy.from_quat([float(q.x), float(q.y), float(q.z), float(q.w)]).as_euler(
             "xyz", degrees=True
         )
+        x = float(p.x) * scale
+        y = float(p.y) * scale
+        z = float(p.z) * scale
         return ((x, y, z), (float(roll), float(pitch), float(yaw)))
 
     def send_feedback(self, feedback: dict[str, float]) -> None:

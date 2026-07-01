@@ -29,6 +29,11 @@ OBS_LANGUAGE_ATTENTION_MASK = OBS_LANGUAGE + ".attention_mask"
 OBS_LANGUAGE_SUBTASK = OBS_STR + ".subtask"
 OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
+OBS_LANGUAGE_TOKEN_AR_MASK = OBS_LANGUAGE + ".token_ar_mask"
+OBS_LANGUAGE_TOKEN_LOSS_MASK = OBS_LANGUAGE + ".token_loss_mask"
+
+# Per-frame subtask label stored in LeRobot datasets (complementary to episode-level ``task``).
+SUBTASK = "subtask"
 
 ACTION = "action"
 ACTION_PREFIX = ACTION + "."

@@ -295,4 +295,13 @@ class DatasetReader:
         task_idx = item["task_index"].item()
         item["task"] = self._meta.tasks.iloc[task_idx].name
 
+        if "subtask" in self._meta.features and "subtask" in item:
+            subtask_val = item["subtask"]
+            if isinstance(subtask_val, torch.Tensor):
+                if subtask_val.numel() == 1:
+                    subtask_val = subtask_val.item()
+                else:
+                    subtask_val = subtask_val[0].item() if subtask_val.ndim > 0 else subtask_val.item()
+            item["subtask"] = str(subtask_val) if subtask_val is not None else ""
+
         return item

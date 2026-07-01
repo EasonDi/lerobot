@@ -197,3 +197,12 @@ python src/lerobot/scripts/lerobot_train.py \
     支持键盘按键（例如 + / –）实时增加或减小 S 值，并可显示当前值。
 
     注意事项：缩放因子独立应用于平移，不影响旋转
+
+
+[
+    "approach the blue cylinder",
+    "align and grasp the blue cylinder",
+    "move to the pink base with the cylinder",
+    "align and insert the cylinder into the hole",
+    "correct the insertion"
+  ]'
