@@ -150,6 +150,39 @@ Task: {task}, State: {state};
 Action: {subtask}
 ```
 
+### Annotate an existing dataset
+
+Install the web UI extra: `pip install 'lerobot[annotate]'`.
+
+The default **Gradio web UI** shows **all dataset cameras** (1/2/3+), a composite grid, timeline scrubber, speed slider (0.25x–4x), and subtask buttons. Open `http://127.0.0.1:7860` after launch.
+
+```bash
+lerobot-annotate-subtask \
+    --mode annotate \
+    --ui web \
+    --repo_id local/gyl_dataset \
+    --root /path/to/your_dataset \
+    --subtask_list='["step one", "step two", "step three"]' \
+    --export_after_annotate true \
+    --output_root /path/to/your_dataset_subtask
+```
+
+Optional: limit cameras with `--camera_keys='["observation.images.top", "observation.images.left_wrist"]'`. Omit to use every camera in the dataset.
+
+OpenCV fallback (`--ui opencv`): multi-camera mosaic, click timeline to scrub, `[`/`]` speed, `-`/`+` jump 5s, same subtask hotkeys as recording.
+
+Export only (if you annotated earlier):
+
+```bash
+lerobot-annotate-subtask \
+    --mode export \
+    --repo_id local/gyl_dataset \
+    --root /path/to/your_dataset \
+    --subtask_list='["step one", "step two", "step three"]' \
+    --output_repo_id local/gyl_dataset_subtask \
+    --output_root /path/to/your_dataset_subtask
+```
+
 Record with subtask labels (CRP arm example):
 
 ```bash

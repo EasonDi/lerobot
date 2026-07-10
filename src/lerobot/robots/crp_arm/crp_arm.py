@@ -15,9 +15,11 @@
 # limitations under the License.
 
 import logging
+import os
 import time
 from functools import cached_property
-from typing import Any
+from pathlib import Path
+from typing import Any, TextIO
 
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
@@ -68,6 +70,8 @@ class CRPArm(Robot):
 
         self.cameras = make_cameras_from_configs(config.cameras)
         self._gj_traj = None
+        self._action_log_file: TextIO | None = None
+        self._action_log_t0: float | None = None
 
     # @property
     # def _motors_ft(self) -> dict[str, type]:
@@ -156,6 +160,7 @@ class CRPArm(Robot):
         for cam in self.cameras.values():
             cam.disconnect()
 
+        self._close_action_log()
         self._gj_traj = None
         logger.info(f"{self} disconnected.")
 
@@ -234,6 +239,27 @@ class CRPArm(Robot):
         obs_dict.update(self._read_proprio_observation())
         return obs_dict
 
+    def _close_action_log(self) -> None:
+        if self._action_log_file is not None:
+            self._action_log_file.close()
+            self._action_log_file = None
+            self._action_log_t0 = None
+
+    def _log_sent_action(self, sent: dict[str, Any]) -> None:
+        """Append one row of actually-sent joint/gripper values (``CRP_ACTION_LOG_PATH``)."""
+        log_path = os.environ.get("CRP_ACTION_LOG_PATH", "crp_deploy_actions.txt")
+        if self._action_log_file is None:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            self._action_log_file = open(log_path, "w", encoding="utf-8", buffering=1)
+            self._action_log_t0 = time.perf_counter()
+            self._action_log_file.write("# timestamp_s j1 j2 j3 j4 j5 j6 gripper\n")
+            logger.info("%s logging sent actions to %s", self, log_path)
+        t = time.perf_counter() - (self._action_log_t0 or 0.0)
+        joints = [sent[f"j{i}.pos"] for i in range(1, 7)]
+        grip = sent.get("gripper.pos", float("nan"))
+        self._action_log_file.write(
+            f"{t:.6f} " + " ".join(f"{v:.4f}" for v in joints) + f" {grip:.1f}\n"
+        )
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
         """Command arm joints via ``TrajectoryProcessor`` + ``set_GJs`` (same pattern as ``crp_record_omy``).
@@ -274,6 +300,7 @@ class CRPArm(Robot):
             self.set_GOT(0, got0)
             sent["gripper.pos"] = float(got0)
 
+        self._log_sent_action(sent)
         return sent
 
 

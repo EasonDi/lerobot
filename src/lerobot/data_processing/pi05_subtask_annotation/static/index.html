@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LeRobot PI05 Subtask Annotator</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css?v=2" />
+  </head>
+  <body>
+    <div class="app" data-max-playback-speed="16">
+      <header class="app-header">
+        <div>
+          <p class="eyebrow">LeRobot · PI05</p>
+          <h1>Subtask Annotator</h1>
+        </div>
+        <p class="subtitle">Replay episodes, scrub the timeline, and mark subtask switch points.</p>
+      </header>
+
+      <section class="panel meta-panel">
+        <div id="progress" class="meta-line strong">Loading…</div>
+        <div id="status" class="meta-line muted"></div>
+        <div id="task-text" class="meta-line task"></div>
+      </section>
+
+      <section class="panel video-panel">
+        <div class="video-frame">
+          <canvas id="video-canvas"></canvas>
+        </div>
+      </section>
+
+      <section class="panel timeline-panel">
+        <canvas id="timeline-canvas" width="1280" height="44"></canvas>
+        <div id="timeline-footer" class="timeline-footer">frame 0/0</div>
+      </section>
+
+      <section class="panel controls-panel">
+        <label class="slider-label">
+          <span class="slider-title">Frame</span>
+          <input id="frame-slider" type="range" min="0" max="0" value="0" step="1" />
+        </label>
+        <label class="slider-label">
+          <span class="slider-title">Speed <span id="speed-value" class="speed-badge">1.00x</span></span>
+          <input id="speed-slider" type="range" min="0.25" max="16" value="1" step="0.25" />
+        </label>
+      </section>
+
+      <section class="buttons-row toolbar-row">
+        <button id="play-btn" class="btn primary">Play / Pause</button>
+        <button id="step-back-btn" class="btn">◀ 1 frame</button>
+        <button id="step-fwd-btn" class="btn">1 frame ▶</button>
+        <button id="jump-back-btn" class="btn">⏪ -5s</button>
+        <button id="jump-fwd-btn" class="btn">+5s ⏩</button>
+        <button id="undo-btn" class="btn">Undo</button>
+        <button id="reset-btn" class="btn">Reset episode</button>
+      </section>
+
+      <section class="panel subtask-panel">
+        <div class="panel-heading">
+          <span class="label">Current subtask</span>
+          <span id="current-subtask" class="subtask-value">—</span>
+        </div>
+        <div id="subtask-buttons" class="subtask-buttons"></div>
+      </section>
+
+      <section class="buttons-row episode-row">
+        <button id="prev-episode-btn" class="btn">← Previous episode</button>
+        <button id="save-btn" class="btn primary save-btn">Save &amp; Next episode</button>
+        <button id="next-episode-btn" class="btn">Next episode →</button>
+        <button id="skip-btn" class="btn ghost">Skip episode</button>
+      </section>
+
+      <footer class="help">
+        Keyboard:
+        <kbd>1</kbd>–<kbd>9</kbd> subtask ·
+        <kbd>Space</kbd> play/pause ·
+        <kbd>←</kbd>/<kbd>→</kbd> ±1 frame ·
+        <kbd>Z</kbd> undo ·
+        <kbd>Enter</kbd> save ·
+        <kbd>Backspace</kbd> prev episode ·
+        <kbd>PageDown</kbd> next episode
+      </footer>
+    </div>
+
+    <script src="/static/app.js?v=2"></script>
+  </body>
+</html>

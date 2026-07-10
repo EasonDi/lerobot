@@ -115,9 +115,9 @@ lerobot-record \
     --dataset.reset_time_s=10 
 
 python -m lerobot.scripts.lerobot_edit_dataset \
-            --repo_id dataset/complete_task \
+            --repo_id dataset/gyl_duo_arm_mixture_subtask \
             --operation.type merge \
-            --operation.repo_ids "['dataset/complete_task_1', 'dataset/complete_task_2', 'dataset/complete_task_3']"
+            --operation.repo_ids "['dataset/gyl_both_arm_subtask', 'dataset/gyl_left_conti_subtask', 'dataset/gyl_left_subtask', 'dataset/gyl_right_subtask']"
 
 
 lerobot-record     --robot.type=so101_follower     --robot.port=/dev/ttyACM0     --robot.cameras="{ front: {type: opencv, index_or_path: 8, width: 640, height: 480, fps: 30}, side: {type: opencv, index_or_path: 16, width: 640, height: 480, fps: 30}}"     --robot.id=follower     --teleop.type=so101_leader     --teleop.port=/dev/ttyACM1     --teleop.id=leader     --dataset.repo_id=dataset/subtask_black_and_blue     --dataset.num_episodes=80     --dataset.single_task="Put the black objects to the left box and the blue objects to the right box"     --display_data=true     --dataset.push_to_hub=false     --dataset.episode_time_s=120     --dataset.reset_time_s=10
