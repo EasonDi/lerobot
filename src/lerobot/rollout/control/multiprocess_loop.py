@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fixed-rate control loop with decoupled inference (deploy v2)."""
+"""Fixed-rate control loop with decoupled inference (``lerobot-deploy``)."""
 
 from __future__ import annotations
 

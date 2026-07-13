@@ -152,6 +152,12 @@ Action: {subtask}
 
 ### Annotate an existing dataset
 
+<Tip>
+Use **`lerobot-annotate-subtask`** (extra **`lerobot[annotate]`**) for per-frame **`subtask`** labels used by PI0.5 auxiliary loss training.
+
+This is **not** upstream **`lerobot-annotate`** (extra **`lerobot[annotations]`**), which runs a steerable VLM pipeline for general language/plan annotations. For SARM reward models, see `sarm_annotations/subtask_annotation.py` — a third, separate tool.
+</Tip>
+
 Install the web UI extra: `pip install 'lerobot[annotate]'`.
 
 The default **Gradio web UI** shows **all dataset cameras** (1/2/3+), a composite grid, timeline scrubber, speed slider (0.25x–4x), and subtask buttons. Open `http://127.0.0.1:7860` after launch.
@@ -216,7 +222,7 @@ flow-matching gradients update only the action expert, while subtask CE updates 
 Subtask decoding uses **constrained decode** over `subtask_vocab` from the dataset when
 `subtask_candidate_match=constrained` (default). Use `postprocess` for legacy fuzzy matching.
 
-At inference, only pass the high-level `task`; the policy autoregressively predicts a subtask, then runs flow-matching for actions. Deploy v2 logs `predicted_subtask` when subtask inference is enabled.
+At inference, only pass the high-level `task`; the policy autoregressively predicts a subtask, then runs flow-matching for actions. `lerobot-deploy` logs `predicted_subtask` when subtask inference is enabled.
 
 ## Performance Results
 

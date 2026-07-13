@@ -32,7 +32,7 @@ LeRobot = **datasets + policies + envs + robot control**, unified by a small set
 - **Policies** (`ACT`, `Diffusion`, `SmolVLA`, `π0`, `π0.5`, `Wall-X`, `X-VLA`, `VQ-BeT`, `TD-MPC`, …) — all inherit `PreTrainedPolicy` and can be pushed/pulled from the Hub.
 - **Processors** — small composable transforms between dataset → policy → robot.
 - **Envs** (sim) and **Robots** (real) — same action/observation contract so code swaps cleanly.
-- **CLI** — `lerobot-record`, `lerobot-train`, `lerobot-eval`, `lerobot-teleoperate`, `lerobot-calibrate`, `lerobot-find-port`, `lerobot-setup-motors`, `lerobot-replay`.
+- **CLI** — `lerobot-record`, `lerobot-train`, `lerobot-eval`, `lerobot-teleoperate`, `lerobot-calibrate`, `lerobot-find-port`, `lerobot-setup-motors`, `lerobot-replay`. On the CRP branch: `lerobot-deploy`, `lerobot-annotate-subtask` (see §9).
 
 See [`AGENTS.md`](./AGENTS.md) for repo architecture.
 
@@ -403,7 +403,44 @@ Single-task grasp-and-place with 50 clean episodes: ACT should reach **> 70% suc
 
 ---
 
-## 9. Further reading & resources
+## 9. CRP branch extras (`yuxuan/crp-custom`)
+
+These utilities live on the CRP customization branch and are not part of upstream LeRobot's default SO-101 path.
+
+### 9.1 Real-robot deploy
+
+Use **`lerobot-deploy`** — fixed-rate control loop + rollout inference stack (sync / RTC, multi-robot).
+
+```bash
+lerobot-deploy \
+    --policy.path=/path/to/checkpoint/pretrained_model \
+    --inference.type=rtc \
+    --robot.type=crp_arm \
+    --task="pick up cube" \
+    --fps=30
+```
+
+See [`docs/source/pi05.mdx`](./docs/source/pi05.mdx) for PI0.5 + subtask deploy notes.
+
+### 9.2 Subtask annotation (PI0.5 training)
+
+For per-frame **`subtask`** labels on robot datasets, use **`lerobot-annotate-subtask`** only:
+
+```bash
+pip install 'lerobot[annotate]'   # Gradio/FastAPI web UI deps — NOT lerobot[annotations]
+lerobot-annotate-subtask --mode annotate --ui web --repo_id local/my_dataset ...
+```
+
+| Extra | CLI | Purpose |
+|-------|-----|---------|
+| **`lerobot[annotate]`** | `lerobot-annotate-subtask` | Manual per-frame subtask labels for PI0.5 CE loss |
+| **`lerobot[annotations]`** | `lerobot-annotate` | Upstream steerable VLM auto-labeling (plans, language fields) |
+
+Do not mix these extras when following PI0.5 subtask fine-tuning — install **`annotate`**, not **`annotations`**.
+
+---
+
+## 10. Further reading & resources
 
 - **Getting started:** [`installation.mdx`](./docs/source/installation.mdx) · [`il_robots.mdx`](./docs/source/il_robots.mdx) · [What makes a good dataset](https://huggingface.co/blog/lerobot-datasets)
 - **Per-policy docs:** browse [`docs/source/*.mdx`](./docs/source/) (policies, hardware, benchmarks, advanced training).

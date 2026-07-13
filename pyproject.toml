@@ -135,6 +135,8 @@ core_scripts = ["lerobot[dataset]", "lerobot[hardware]", "lerobot[viz]"]
 evaluation = ["lerobot[av-dep]"]
 # lerobot-dataset-viz, lerobot-imgtransform-viz
 dataset_viz = ["lerobot[dataset]", "lerobot[viz]"]
+# PI0.5 per-frame subtask labeling UI (lerobot-annotate-subtask). Not the same as
+# ``annotations`` below, which powers upstream steerable VLM labeling (lerobot-annotate).
 annotate = [
     "lerobot[dataset]",
     "fastapi>=0.115.0,<1.0",
@@ -368,7 +370,7 @@ lerobot-annotate-subtask="lerobot.scripts.lerobot_annotate_subtask:main"
 lerobot-setup-can="lerobot.scripts.lerobot_setup_can:main"
 lerobot-annotate="lerobot.scripts.lerobot_annotate:main"
 lerobot-rollout="lerobot.scripts.lerobot_rollout:main"
-lerobot-deploy-v2="lerobot.scripts.lerobot_deploy_v2:main"
+lerobot-deploy="lerobot.scripts.lerobot_deploy:main"
 
 # ---------------- Tool Configurations ----------------
 

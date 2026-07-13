@@ -61,7 +61,7 @@ class BaseStrategyConfig(RolloutStrategyConfig):
 @RolloutStrategyConfig.register_subclass("deploy")
 @dataclass
 class DeployStrategyConfig(RolloutStrategyConfig):
-    """Fixed-rate deployment with decoupled inference (``lerobot-deploy-v2``)."""
+    """Fixed-rate deployment with decoupled inference (``lerobot-deploy``)."""
 
     pass
 
@@ -379,8 +379,8 @@ class RolloutConfig:
 
 
 @dataclass
-class DeployV2Config(RolloutConfig):
-    """Top-level configuration for ``lerobot-deploy-v2``.
+class DeployConfig(RolloutConfig):
+    """Top-level configuration for ``lerobot-deploy``.
 
     Fixed-rate real-robot deployment for ACT, SmolVLA, XVLA, Pi0, and related
     policies.  Control frequency is **not** tied to ``train_config.json`` —
