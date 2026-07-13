@@ -120,6 +120,9 @@ class PiGemmaRMSNorm(nn.Module):
             return normed.type_as(x), None
         if cond.shape[-1] != self.cond_dim:
             raise ValueError(f"Expected cond dim {self.cond_dim}, got {cond.shape[-1]}")
+        dense_dtype = self.dense.weight.dtype
+        if cond.dtype != dense_dtype:
+            cond = cond.to(dtype=dense_dtype)
         modulation = self.dense(cond)
         if len(x.shape) == 3:
             modulation = modulation.unsqueeze(1)

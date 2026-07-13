@@ -27,6 +27,7 @@ from lerobot.policies.utils import make_robot_action, prepare_observation_for_in
 from lerobot.processor import PolicyProcessorPipeline
 
 from .base import InferenceEngine
+from .subtask_logging import PredictedSubtaskLogger
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class SyncInferenceEngine(InferenceEngine):
         self._task = task
         self._device = torch.device(device or "cpu")
         self._robot_type = robot_type
+        self._subtask_logger = PredictedSubtaskLogger()
         logger.info(
             "SyncInferenceEngine initialized (device=%s, action_keys=%d)",
             self._device,
@@ -114,6 +116,7 @@ class SyncInferenceEngine(InferenceEngine):
             observation = self._preprocessor(observation)
             action = self._policy.select_action(observation)
             action = self._postprocessor(action)
+            self._subtask_logger.maybe_log(self._policy, task=self._task)
         action_tensor = action.squeeze(0).cpu()
 
         # Reorder to match dataset action ordering so the caller can treat

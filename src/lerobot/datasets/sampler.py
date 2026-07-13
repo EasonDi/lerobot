@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from collections import Counter
 from collections.abc import Iterator
 
 import torch
@@ -84,3 +85,98 @@ class EpisodeAwareSampler:
 
     def __len__(self) -> int:
         return len(self.indices)
+
+
+class EpisodeAwareWeightedSampler:
+    """Episode-filtered sampler with optional inverse-frequency frame weights."""
+
+    def __init__(
+        self,
+        indices: list[int],
+        weights: list[float],
+        *,
+        shuffle: bool = True,
+        num_samples: int | None = None,
+    ):
+        if len(indices) != len(weights):
+            raise ValueError(
+                f"indices and weights must have the same length, got {len(indices)} and {len(weights)}"
+            )
+        if not indices:
+            raise ValueError("EpisodeAwareWeightedSampler requires at least one frame index.")
+        self.indices = indices
+        self.weights = torch.as_tensor(weights, dtype=torch.double)
+        self.shuffle = shuffle
+        self.num_samples = num_samples if num_samples is not None else len(indices)
+
+    def __iter__(self) -> Iterator[int]:
+        if self.shuffle:
+            weighted = torch.utils.data.WeightedRandomSampler(
+                weights=self.weights,
+                num_samples=self.num_samples,
+                replacement=True,
+            )
+            for position in weighted:
+                yield self.indices[int(position)]
+            return
+        for idx in self.indices:
+            yield idx
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+def compute_balanced_frame_weights(
+    hf_dataset,
+    frame_indices: list[int],
+    *,
+    balance_subtask: bool = False,
+    balance_task: bool = False,
+    subtask_key: str = "subtask",
+) -> list[float]:
+    """Compute per-frame weights for inverse-frequency balancing."""
+    if not balance_subtask and not balance_task:
+        return [1.0] * len(frame_indices)
+
+    column_names = set(hf_dataset.column_names)
+    weights = [1.0] * len(frame_indices)
+
+    if balance_subtask:
+        if subtask_key not in column_names:
+            raise ValueError(
+                f"balance_subtask_sampling=True requires '{subtask_key}' in the dataset, "
+                f"available columns: {sorted(column_names)}"
+            )
+        subtask_counts: Counter[str] = Counter()
+        frame_subtasks: list[str] = []
+        for frame_idx in frame_indices:
+            value = hf_dataset[int(frame_idx)][subtask_key]
+            if isinstance(value, torch.Tensor):
+                value = value.item() if value.numel() == 1 else str(value[0].item())
+            subtask = str(value)
+            frame_subtasks.append(subtask)
+            subtask_counts[subtask] += 1
+        for i, subtask in enumerate(frame_subtasks):
+            weights[i] *= 1.0 / subtask_counts[subtask]
+
+    if balance_task:
+        if "task_index" not in column_names:
+            raise ValueError(
+                "balance_task_sampling=True requires 'task_index' in the dataset, "
+                f"available columns: {sorted(column_names)}"
+            )
+        task_counts: Counter[int] = Counter()
+        frame_tasks: list[int] = []
+        for frame_idx in frame_indices:
+            value = hf_dataset[int(frame_idx)]["task_index"]
+            task_idx = int(value.item()) if isinstance(value, torch.Tensor) else int(value)
+            frame_tasks.append(task_idx)
+            task_counts[task_idx] += 1
+        for i, task_idx in enumerate(frame_tasks):
+            weights[i] *= 1.0 / task_counts[task_idx]
+
+    total = float(sum(weights))
+    if total <= 0.0:
+        return [1.0] * len(frame_indices)
+    scale = len(weights) / total
+    return [weight * scale for weight in weights]

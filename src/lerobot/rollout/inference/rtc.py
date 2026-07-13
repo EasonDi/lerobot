@@ -45,6 +45,7 @@ from lerobot.utils.feature_utils import build_dataset_frame
 
 from ..robot_wrapper import ThreadSafeRobot
 from .base import InferenceEngine
+from .subtask_logging import PredictedSubtaskLogger
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ _RTC_ERROR_RETRY_DELAY_S: float = 0.5
 _RTC_MAX_CONSECUTIVE_ERRORS: int = 10
 # Hard timeout for joining the RTC thread on stop().
 _RTC_JOIN_TIMEOUT_S: float = 3.0
+_SUBTASK_LOGGER = PredictedSubtaskLogger()
 
 
 def compute_rtc_delay_steps(
@@ -142,6 +144,7 @@ def run_rtc_inference_step(
     actions = policy.predict_action_chunk(
         preprocessed, inference_delay=inference_delay, prev_chunk_left_over=rtc_prev
     )
+    _SUBTASK_LOGGER.maybe_log(policy, task=task)
 
     original = actions.squeeze(0).clone()
     processed = postprocessor(actions).squeeze(0)

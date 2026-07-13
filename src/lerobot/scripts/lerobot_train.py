@@ -47,6 +47,8 @@ from lerobot.datasets import EpisodeAwareSampler, make_dataset
 from lerobot.envs import close_envs, make_env, make_env_pre_post_processors
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
+from lerobot.policies.pi05.configuration_pi05 import PI05Config
+from lerobot.policies.pi05.subtask_config_utils import should_rebuild_pi05_processors_from_config
 from lerobot.rewards import make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.import_utils import register_third_party_plugins
@@ -303,6 +305,16 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         )
         processor_pretrained_path = None
 
+    if isinstance(active_cfg, PI05Config) and should_rebuild_pi05_processors_from_config(
+        active_cfg, resume=cfg.resume
+    ):
+        logging.warning(
+            "PI05 subtask/hierarchical training requires Pi05SubtaskTokenizerProcessorStep; "
+            "rebuilding processors from the current policy config instead of loading from %s.",
+            processor_pretrained_path,
+        )
+        processor_pretrained_path = None
+
     processor_kwargs = {}
     postprocessor_kwargs = {}
     if (processor_pretrained_path and not cfg.resume) or not processor_pretrained_path:
@@ -391,13 +403,24 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     # create dataloader for offline training
     if hasattr(active_cfg, "drop_n_last_frames"):
         shuffle = False
-        sampler = EpisodeAwareSampler(
-            dataset.meta.episodes["dataset_from_index"],
-            dataset.meta.episodes["dataset_to_index"],
-            episode_indices_to_use=dataset.episodes,
-            drop_n_last_frames=active_cfg.drop_n_last_frames,
-            shuffle=True,
-        )
+        if isinstance(cfg.policy, PI05Config) and (
+            cfg.policy.balance_subtask_sampling or cfg.policy.balance_task_sampling
+        ):
+            from lerobot.policies.pi05.subtask_config_utils import make_pi05_training_sampler
+
+            sampler = make_pi05_training_sampler(
+                dataset,
+                cfg.policy,
+                drop_n_last_frames=active_cfg.drop_n_last_frames,
+            )
+        else:
+            sampler = EpisodeAwareSampler(
+                dataset.meta.episodes["dataset_from_index"],
+                dataset.meta.episodes["dataset_to_index"],
+                episode_indices_to_use=dataset.episodes,
+                drop_n_last_frames=active_cfg.drop_n_last_frames,
+                shuffle=True,
+            )
     else:
         shuffle = True
         sampler = None

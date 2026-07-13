@@ -200,10 +200,23 @@ lerobot-train \
     --policy.type=pi05 \
     --policy.pretrained_path=lerobot/pi05_base \
     --policy.enable_subtask_loss=true \
-    --policy.subtask_loss_weight=1.0
+    --policy.train_expert_only=false \
+    --policy.subtask_loss_weight=1.0 \
+    --policy.subtask_scheduled_sampling_max_prob=0.4 \
+    --policy.subtask_scheduled_sampling_warmup_steps=2000 \
+    --policy.subtask_scheduled_sampling_ramp_steps=5000 \
+    --policy.balance_subtask_sampling=true \
+    --policy.balance_task_sampling=true
 ```
 
-At inference, only pass the high-level `task`; the policy autoregressively predicts a subtask, then runs flow-matching for actions. Deploy logs `predicted_subtask` when `--policy.enable_subtask_loss=true`.
+Knowledge insulation (KI) is **auto-enabled** when `enable_subtask_loss=true` unless you set
+`enable_knowledge_insulation=false` explicitly. KI applies the OpenPI / pi0.5 recipe: action
+flow-matching gradients update only the action expert, while subtask CE updates the VLM backbone.
+
+Subtask decoding uses **constrained decode** over `subtask_vocab` from the dataset when
+`subtask_candidate_match=constrained` (default). Use `postprocess` for legacy fuzzy matching.
+
+At inference, only pass the high-level `task`; the policy autoregressively predicts a subtask, then runs flow-matching for actions. Deploy v2 logs `predicted_subtask` when subtask inference is enabled.
 
 ## Performance Results
 

@@ -52,6 +52,18 @@ def _encode_chars(text: str, add_special_tokens: bool) -> tuple[list[int], list[
 class _CharTokenizer:
     """Tiny deterministic tokenizer for mask unit tests (no Hugging Face download)."""
 
+    eos_token_id = 0
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        if isinstance(token_ids, torch.Tensor):
+            token_ids = token_ids.tolist()
+        chars = []
+        for token_id in token_ids:
+            if skip_special_tokens and token_id in (0, 1):
+                continue
+            chars.append(chr(int(token_id)))
+        return "".join(chars)
+
     def __call__(self, texts, add_special_tokens=True, max_length=None, return_offsets_mapping=False, **kwargs):
         if isinstance(texts, str):
             texts = [texts]
@@ -154,7 +166,70 @@ def test_pi05_config_subtask_defaults():
     assert config.subtask_key == SUBTASK
     assert config.subtask_decode_use_cache is True
     assert config.subtask_decode_temperature == 0.0
-    assert config.subtask_candidate_match == "postprocess"
+    assert config.subtask_candidate_match == "constrained"
+    assert PI05Config().enable_knowledge_insulation is False
+
+
+def test_pi05_config_auto_enables_ki_with_subtask():
+    config = PI05Config(enable_subtask_loss=True)
+    assert config.enable_knowledge_insulation is True
+
+
+def test_pi05_config_rejects_train_expert_only_with_subtask():
+    with pytest.raises(ValueError, match="train_expert_only"):
+        PI05Config(enable_subtask_loss=True, train_expert_only=True)
+
+
+def test_pi05_config_respects_explicit_ki_disable_with_subtask():
+    config = PI05Config(enable_subtask_loss=True, enable_knowledge_insulation=False)
+    assert config.enable_knowledge_insulation is False
+
+
+def test_should_rebuild_pi05_processors_from_config():
+    from lerobot.policies.pi05.subtask_config_utils import should_rebuild_pi05_processors_from_config
+
+    base = PI05Config(pretrained_path="lerobot/pi05_base", enable_subtask_loss=True)
+    assert should_rebuild_pi05_processors_from_config(base, resume=False) is True
+    assert should_rebuild_pi05_processors_from_config(base, resume=True) is False
+
+    plain = PI05Config(pretrained_path="lerobot/pi05_base", enable_subtask_loss=False)
+    assert should_rebuild_pi05_processors_from_config(plain, resume=False) is False
+
+
+def test_make_pi05_preprocessors_use_subtask_tokenizer_when_subtask_loss_enabled(monkeypatch):
+    from lerobot.policies.pi05 import processor_pi05
+    from lerobot.policies.pi05.processor_pi05 import (
+        Pi05SubtaskTokenizerProcessorStep,
+        make_pi05_pre_post_processors,
+    )
+
+    monkeypatch.setattr(
+        processor_pi05.AutoTokenizer,
+        "from_pretrained",
+        lambda *_args, **_kwargs: object(),
+    )
+
+    config = PI05Config(enable_subtask_loss=True, tokenizer_max_length=128)
+    preprocessor, _post = make_pi05_pre_post_processors(config, dataset_stats=None)
+    assert any(isinstance(step, Pi05SubtaskTokenizerProcessorStep) for step in preprocessor.steps)
+
+
+def test_effective_scheduled_sampling_prob_ramp():
+    config = PI05Config(
+        enable_subtask_loss=True,
+        subtask_scheduled_sampling_prob=0.2,
+        subtask_scheduled_sampling_max_prob=0.5,
+        subtask_scheduled_sampling_warmup_steps=10,
+        subtask_scheduled_sampling_ramp_steps=10,
+    )
+    policy = PI05Policy.__new__(PI05Policy)
+    policy.config = config
+    policy._train_step = 5
+    assert policy._effective_scheduled_sampling_prob() == 0.0
+    policy._train_step = 15
+    assert policy._effective_scheduled_sampling_prob() == 0.25
+    policy._train_step = 25
+    assert policy._effective_scheduled_sampling_prob() == 0.5
 
 
 def test_effective_subtask_weight_ramp():
@@ -172,6 +247,35 @@ def test_effective_subtask_weight_ramp():
     assert policy._effective_subtask_weight() == 0.5
     policy._train_step = 25
     assert policy._effective_subtask_weight() == 1.0
+
+
+def test_normalize_token_offset_mapping_single_and_batch():
+    from lerobot.policies.pi05.subtask_decode_utils import normalize_token_offset_mapping
+
+    single = [(0, 0), (0, 12), (12, 18)]
+    assert normalize_token_offset_mapping(single) == single
+
+    batched = [[(0, 0), (0, 12), (12, 18)]]
+    assert normalize_token_offset_mapping(batched) == single
+
+    tensor = torch.tensor([[0, 0], [0, 12], [12, 18]])
+    assert normalize_token_offset_mapping(tensor) == single
+
+
+def test_subtask_processor_get_token_char_offsets_single_sequence_format():
+    from lerobot.policies.pi05.processor_pi05 import Pi05SubtaskTokenizerProcessorStep
+
+    step = Pi05SubtaskTokenizerProcessorStep.__new__(Pi05SubtaskTokenizerProcessorStep)
+    step.max_length = 128
+
+    class _OffsetTokenizer:
+        def __call__(self, text, **kwargs):
+            assert kwargs.get("return_offsets_mapping") is True
+            return {"offset_mapping": [(0, 0), (0, len(text)), (len(text), len(text))]}
+
+    step.input_tokenizer = _OffsetTokenizer()
+    offsets = step._get_token_char_offsets("Task: demo;\nAction: open\n")
+    assert offsets[1] == (0, len("Task: demo;\nAction: open\n"))
 
 
 def test_subtask_decode_utils_sampling_and_postprocess():
@@ -258,10 +362,9 @@ def test_compute_subtask_loss_per_sample():
     vocab_size = 64
     num_lang = 10
     hidden_dim = 16
-    model = SimpleNamespace(
-        paligemma_with_expert=SimpleNamespace(
-            paligemma=SimpleNamespace(lm_head=nn.Linear(hidden_dim, vocab_size, bias=False))
-        )
+    model = object.__new__(PI05Pytorch)
+    model.paligemma_with_expert = SimpleNamespace(
+        paligemma=SimpleNamespace(lm_head=nn.Linear(hidden_dim, vocab_size, bias=False))
     )
 
     prefix_out = torch.randn(2, 20, hidden_dim)
@@ -274,6 +377,44 @@ def test_compute_subtask_loss_per_sample():
     per_sample = PI05Pytorch._compute_subtask_loss(model, prefix_out, tokens, masks, token_loss_mask)
     assert per_sample.shape == (2,)
     assert (per_sample > 0).all()
+
+
+def test_compute_subtask_loss_aligns_fp32_hidden_to_bf16_lm_head():
+    from types import SimpleNamespace
+
+    vocab_size = 64
+    num_lang = 10
+    hidden_dim = 16
+    lm_head = nn.Linear(hidden_dim, vocab_size, bias=False).to(torch.bfloat16)
+    model = object.__new__(PI05Pytorch)
+    model.paligemma_with_expert = SimpleNamespace(paligemma=SimpleNamespace(lm_head=lm_head))
+
+    prefix_out = torch.randn(2, 20, hidden_dim, dtype=torch.float32)
+    tokens = torch.randint(1, vocab_size, (2, num_lang))
+    masks = torch.ones(2, num_lang, dtype=torch.bool)
+    token_loss_mask = torch.zeros(2, num_lang, dtype=torch.bool)
+    token_loss_mask[0, 5:8] = True
+    token_loss_mask[1, 3:6] = True
+
+    per_sample = PI05Pytorch._compute_subtask_loss(model, prefix_out, tokens, masks, token_loss_mask)
+    assert per_sample.shape == (2,)
+    assert per_sample.dtype == torch.float32
+    assert (per_sample > 0).all()
+
+
+def test_apply_lm_head_returns_float_logits_for_bf16_weights():
+    from types import SimpleNamespace
+
+    hidden_dim = 16
+    vocab_size = 32
+    lm_head = nn.Linear(hidden_dim, vocab_size, bias=False).to(torch.bfloat16)
+    model = object.__new__(PI05Pytorch)
+    model.paligemma_with_expert = SimpleNamespace(paligemma=SimpleNamespace(lm_head=lm_head))
+
+    hidden = torch.randn(3, 5, hidden_dim, dtype=torch.float32)
+    logits = model._apply_lm_head(hidden)
+    assert logits.dtype == torch.float32
+    assert logits.shape == (3, 5, vocab_size)
 
 
 def test_pi05_forward_rejects_empty_subtask_mask():
@@ -320,6 +461,117 @@ def test_subtask_column_feature_and_validate_frame():
         SUBTASK: "open the box",
     }
     validate_frame(frame, features)
+
+
+def test_subtask_constrained_decoder_char_tokenizer():
+    from lerobot.policies.pi05.subtask_decode_utils import (
+        SubtaskConstrainedDecoder,
+        build_subtask_constrained_decoder,
+        subtask_suffix_token_ids,
+    )
+
+    tokenizer = _CharTokenizer()
+    prefix = "Task: box, State: 0;\nAction: "
+    candidates = ["open", "pick"]
+    decoder = build_subtask_constrained_decoder(prefix, candidates, tokenizer)
+    assert decoder is not None
+    assert decoder.candidates == candidates
+    assert decoder.allowed_next_tokens([]) == sorted({ord("o"), ord("p")})
+    assert decoder.allowed_next_tokens([ord("o")]) == [ord("p")]
+    assert decoder.is_complete([ord("o"), ord("p"), ord("e"), ord("n")])
+    assert not decoder.is_complete([ord("o"), ord("p")])
+
+    open_suffix = subtask_suffix_token_ids(prefix, "open", tokenizer)
+    assert open_suffix == [ord(c) for c in "open"]
+
+
+def test_generate_subtask_tokens_constrained_decode():
+    """Constrained decode must pick a candidate subtask from the fixed vocab."""
+    from types import SimpleNamespace
+
+    hidden_dim = 16
+    vocab_size = 256
+    num_image_tokens = 4
+    seq_len = 64
+    prefix_text = "Task: box, State: 0;\nAction: "
+    candidates = ["open", "pick"]
+    tokenizer = _CharTokenizer()
+    prefix_ids = tokenizer(prefix_text, add_special_tokens=True)["input_ids"][0].tolist()
+    prefix_valid_len = len(prefix_ids)
+
+    config = PI05Config(
+        enable_subtask_loss=False,
+        tokenizer_max_length=seq_len,
+        max_subtask_tokens=16,
+        subtask_decode_use_cache=False,
+        subtask_candidates=candidates,
+        subtask_candidate_match="constrained",
+    )
+    model = PI05Pytorch.__new__(PI05Pytorch)
+    model.config = config
+    model._paligemma_tokenizer = tokenizer
+
+    open_suffix = [ord(c) for c in "open"]
+    target_token_id = open_suffix[0]
+
+    lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+    with torch.no_grad():
+        lm_head.weight.zero_()
+        lm_head.weight[target_token_id] = 10.0
+        lm_head.weight[ord("x")] = 20.0  # would win without constraint
+
+    bsize = 1
+
+    def _mock_embed_images(images, img_masks):
+        return (
+            torch.randn(bsize, num_image_tokens, hidden_dim),
+            torch.ones(bsize, num_image_tokens, dtype=torch.bool),
+        )
+
+    def _mock_assemble(image_embs, image_pad_masks, tokens, masks, lang_att_masks=None):
+        lang_len = tokens.shape[1]
+        total = num_image_tokens + lang_len
+        return (
+            torch.randn(bsize, total, hidden_dim),
+            torch.ones(bsize, total, dtype=torch.bool),
+            torch.zeros(bsize, total, dtype=torch.bool),
+            num_image_tokens,
+        )
+
+    def _mock_forward_prefix_lm(prefix_embs, prefix_pad_masks, prefix_att_masks, **kwargs):
+        seq_len_local = prefix_pad_masks.shape[1]
+        if kwargs.get("incremental"):
+            out = torch.ones(bsize, 1, hidden_dim)
+        else:
+            out = torch.zeros(bsize, seq_len_local, hidden_dim)
+            out[:, -1, :] = 1.0
+        return out, {}
+
+    model.paligemma_with_expert = SimpleNamespace(
+        paligemma=SimpleNamespace(lm_head=lm_head),
+        embed_language_tokens=lambda t: torch.randn(bsize, t.shape[1], hidden_dim),
+    )
+    model._embed_images = _mock_embed_images
+    model._assemble_prefix_embs = _mock_assemble
+    model._forward_prefix_lm = _mock_forward_prefix_lm
+    model._prepare_attention_masks_4d = lambda att_2d_masks: att_2d_masks.unsqueeze(1)
+
+    tokens = torch.zeros(bsize, seq_len, dtype=torch.long)
+    tokens[0, :prefix_valid_len] = torch.tensor(prefix_ids)
+    masks = torch.zeros(bsize, seq_len, dtype=torch.bool)
+    masks[0, :prefix_valid_len] = True
+
+    out_tokens, out_masks, subtask_text, _lang_att, _cache = model.generate_subtask_tokens(
+        [torch.zeros(bsize, 3, 224, 224)],
+        [torch.ones(bsize, dtype=torch.bool)],
+        tokens,
+        masks,
+        max_steps=len(open_suffix),
+    )
+
+    assert subtask_text == "open"
+    generated = out_tokens[0, prefix_valid_len : prefix_valid_len + len(open_suffix)].tolist()
+    assert generated == open_suffix
 
 
 def test_generate_subtask_tokens_writes_into_pad_slots():
@@ -411,3 +663,62 @@ def test_generate_subtask_tokens_writes_into_pad_slots():
     assert (out_tokens[0, prefix_valid_len : prefix_valid_len + max_steps] == predicted_token_id).all()
     assert lang_att_masks[0, :prefix_valid_len].sum() == 0
     assert lang_att_masks[0, prefix_valid_len : prefix_valid_len + max_steps].sum() == max_steps
+
+
+def test_assemble_prefix_embs_aligns_fp32_images_with_bf16_language():
+    """OpenPI keeps vision activations in fp32 while language embeddings use bf16."""
+    from types import SimpleNamespace
+
+    fake_pwe = SimpleNamespace(
+        paligemma=SimpleNamespace(
+            model=SimpleNamespace(
+                language_model=SimpleNamespace(
+                    layers=[
+                        SimpleNamespace(
+                            self_attn=SimpleNamespace(
+                                q_proj=SimpleNamespace(weight=torch.zeros(1, dtype=torch.bfloat16))
+                            )
+                        )
+                    ]
+                )
+            )
+        ),
+        embed_language_tokens=lambda tokens: torch.randn(
+            tokens.shape[0], tokens.shape[1], 8, dtype=torch.bfloat16
+        ),
+    )
+
+    model = object.__new__(PI05Pytorch)
+    model.paligemma_with_expert = fake_pwe
+    model._apply_checkpoint = lambda func, *args, **kwargs: func(*args, **kwargs)
+
+    bsize, num_img, hidden = 2, 4, 8
+    image_embs = torch.randn(bsize, num_img, hidden, dtype=torch.float32)
+    image_pad_masks = torch.ones(bsize, num_img, dtype=torch.bool)
+    tokens = torch.zeros(bsize, 3, dtype=torch.long)
+    masks = torch.ones(bsize, 3, dtype=torch.bool)
+
+    embs, _pad_masks, _att_masks, num_image_tokens = model._assemble_prefix_embs(
+        image_embs, image_pad_masks, tokens, masks
+    )
+
+    assert embs.dtype == torch.bfloat16
+    assert image_embs.dtype == torch.float32
+    assert num_image_tokens == num_img
+
+
+def test_pigemma_rmsnorm_adaptive_dense_accepts_bf16_cond_with_fp32_weights():
+    """AdaRMS dense is kept in float32; cond may arrive as bf16 from upstream casts."""
+    from lerobot.policies.pi_gemma import PiGemmaRMSNorm
+
+    norm = PiGemmaRMSNorm(dim=1024, cond_dim=1024)
+    norm.dense.weight.data = norm.dense.weight.data.to(torch.float32)
+    norm.dense.bias.data = norm.dense.bias.data.to(torch.float32)
+
+    x = torch.randn(2, 4, 1024, dtype=torch.bfloat16)
+    cond = torch.randn(2, 1024, dtype=torch.bfloat16)
+
+    out, gate = norm(x, cond=cond)
+    assert out.dtype == torch.bfloat16
+    assert gate is not None
+    assert gate.dtype == torch.bfloat16

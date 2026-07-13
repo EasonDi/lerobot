@@ -18,10 +18,44 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from difflib import get_close_matches
 
 import torch
 from torch import Tensor
+
+
+def _is_char_offset_pair(value: object) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(x, int) for x in value)
+
+
+def normalize_token_offset_mapping(offsets: object) -> list[tuple[int, int]]:
+    """Normalize Hugging Face ``offset_mapping`` to ``[(start, end), ...]``.
+
+    Tokenizers may return either a single sequence ``[(s, e), ...]`` or a one-item batch
+    ``[[(s, e), ...]]`` depending on the backend and call site.
+    """
+    if offsets is None:
+        return []
+    if isinstance(offsets, torch.Tensor):
+        rows = offsets.tolist()
+    else:
+        rows = list(offsets)
+    if not rows:
+        return []
+
+    first = rows[0]
+    if (
+        isinstance(first, (list, tuple))
+        and first
+        and isinstance(first[0], (list, tuple))
+    ):
+        rows = list(first)
+
+    if rows and _is_char_offset_pair(rows[0]):
+        return [(int(start), int(end)) for start, end in rows]
+
+    return [(int(start), int(end)) for start, end in rows]
 
 
 def sample_next_token(
@@ -50,6 +84,85 @@ def sample_next_token(
 
     probs = scaled.softmax(dim=-1)
     return torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+
+def mask_logits_to_allowed(logits: Tensor, allowed_token_ids: list[int]) -> Tensor:
+    """Mask ``logits`` so only ``allowed_token_ids`` remain finite."""
+    if not allowed_token_ids:
+        return logits
+    masked = logits.clone()
+    disallowed = torch.ones(logits.shape[-1], dtype=torch.bool, device=logits.device)
+    disallowed[allowed_token_ids] = False
+    masked[..., disallowed] = float("-inf")
+    return masked
+
+
+def subtask_suffix_token_ids(prefix_text: str, subtask: str, tokenizer) -> list[int]:
+    """Return token ids belonging to ``subtask`` when tokenizing ``prefix_text + subtask`` jointly."""
+    full = prefix_text + subtask
+    tokenized = tokenizer(full, add_special_tokens=True, return_offsets_mapping=True)
+    ids = tokenized["input_ids"]
+    attn = tokenized["attention_mask"]
+    if isinstance(ids, torch.Tensor):
+        ids = ids[0].tolist() if ids.ndim >= 2 else ids.tolist()
+        attn = attn[0].tolist() if attn.ndim >= 2 else attn.tolist()
+    elif ids and isinstance(ids[0], list):
+        ids = ids[0]
+        attn = attn[0]
+    offsets = normalize_token_offset_mapping(tokenized.get("offset_mapping"))
+
+    prefix_char_len = len(prefix_text)
+    suffix_ids: list[int] = []
+    for idx, token_id in enumerate(ids):
+        if not attn[idx]:
+            continue
+        if offsets:
+            start, end = offsets[idx]
+            if end <= prefix_char_len:
+                continue
+        suffix_ids.append(int(token_id))
+    return suffix_ids
+
+
+@dataclass
+class SubtaskConstrainedDecoder:
+    """Prefix-constrained decoder over a fixed list of subtask strings."""
+
+    token_paths: list[list[int]]
+    candidates: list[str]
+
+    def allowed_next_tokens(self, generated_suffix: list[int]) -> list[int]:
+        allowed: set[int] = set()
+        for path in self.token_paths:
+            if len(generated_suffix) > len(path):
+                continue
+            if path[: len(generated_suffix)] == generated_suffix:
+                if len(generated_suffix) < len(path):
+                    allowed.add(path[len(generated_suffix)])
+        return sorted(allowed)
+
+    def is_complete(self, generated_suffix: list[int]) -> bool:
+        return any(generated_suffix == path for path in self.token_paths)
+
+
+def build_subtask_constrained_decoder(
+    prefix_text: str,
+    candidates: list[str],
+    tokenizer,
+) -> SubtaskConstrainedDecoder | None:
+    """Build a constrained decoder for ``candidates`` after ``prefix_text``."""
+    if not candidates:
+        return None
+    token_paths: list[list[int]] = []
+    matched_candidates: list[str] = []
+    for cand in candidates:
+        suffix_ids = subtask_suffix_token_ids(prefix_text, cand, tokenizer)
+        if suffix_ids:
+            token_paths.append(suffix_ids)
+            matched_candidates.append(cand)
+    if not token_paths:
+        return None
+    return SubtaskConstrainedDecoder(token_paths=token_paths, candidates=matched_candidates)
 
 
 def map_to_nearest_candidate(text: str, candidates: list[str], *, cutoff: float = 0.5) -> str:

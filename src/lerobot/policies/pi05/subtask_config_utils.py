@@ -21,11 +21,20 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+from lerobot.datasets.sampler import (
+    EpisodeAwareSampler,
+    EpisodeAwareWeightedSampler,
+    compute_balanced_frame_weights,
+)
 
 from .configuration_pi05 import PI05Config
+
+if TYPE_CHECKING:
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,64 @@ def apply_pi05_subtask_dataset_defaults(cfg: PI05Config, ds_meta: LeRobotDataset
     if isinstance(vocab, list) and all(isinstance(item, str) for item in vocab):
         cfg.subtask_candidates = vocab
         logger.info("PI05: loaded subtask_candidates from dataset subtask_vocab: %s", vocab)
+
+
+def should_rebuild_pi05_processors_from_config(cfg: PI05Config, *, resume: bool) -> bool:
+    """Return True when PI05 processors must be built from config, not a base checkpoint.
+
+    ``lerobot/pi05_base`` ships a generic tokenizer preprocessor without subtask loss masks.
+    Subtask or hierarchical inference training needs ``Pi05SubtaskTokenizerProcessorStep``.
+    """
+    if resume:
+        return False
+    if cfg.pretrained_path is None:
+        return False
+    return cfg.enable_subtask_loss or cfg.hierarchical_inference
+
+
+def make_pi05_training_sampler(
+    dataset: LeRobotDataset,
+    cfg: PI05Config,
+    *,
+    drop_n_last_frames: int = 0,
+):
+    """Build an episode-aware sampler, optionally with subtask/task balancing for PI05."""
+    episode_sampler = EpisodeAwareSampler(
+        dataset.meta.episodes["dataset_from_index"],
+        dataset.meta.episodes["dataset_to_index"],
+        episode_indices_to_use=dataset.episodes,
+        drop_n_last_frames=drop_n_last_frames,
+        shuffle=False,
+    )
+    if not cfg.balance_subtask_sampling and not cfg.balance_task_sampling:
+        episode_sampler.shuffle = True
+        return episode_sampler
+
+    reader = dataset._ensure_reader()
+    if reader.hf_dataset is None:
+        reader.load_and_activate()
+    hf_dataset = reader.hf_dataset
+    if hf_dataset is None:
+        raise RuntimeError("Cannot build balanced PI05 sampler without a loaded hf_dataset.")
+
+    weights = compute_balanced_frame_weights(
+        hf_dataset,
+        episode_sampler.indices,
+        balance_subtask=cfg.balance_subtask_sampling,
+        balance_task=cfg.balance_task_sampling,
+        subtask_key=cfg.subtask_key,
+    )
+    logger.info(
+        "PI05: using balanced frame sampling (subtask=%s, task=%s, frames=%d)",
+        cfg.balance_subtask_sampling,
+        cfg.balance_task_sampling,
+        len(episode_sampler.indices),
+    )
+    return EpisodeAwareWeightedSampler(
+        episode_sampler.indices,
+        weights,
+        shuffle=True,
+    )
 
 
 def warn_pi05_subtask_config_mismatch(runtime_cfg: PI05Config, checkpoint_path: str | Path) -> None:

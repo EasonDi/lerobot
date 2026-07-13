@@ -30,8 +30,10 @@ from lerobot.policies.utils import make_robot_action, prepare_observation_for_in
 from lerobot.processor import PolicyProcessorPipeline
 
 from .base import InferenceEngine
+from .subtask_logging import PredictedSubtaskLogger
 
 logger = logging.getLogger(__name__)
+_SUBTASK_LOGGER = PredictedSubtaskLogger()
 
 
 def _multiprocessing_context() -> multiprocessing.context.BaseContext:
@@ -71,6 +73,7 @@ def _sync_inference_worker(
                 observation = preprocessor(observation)
                 action = policy.select_action(observation)
                 action = postprocessor(action)
+                _SUBTASK_LOGGER.maybe_log(policy, task=task)
             action_tensor = action.squeeze(0).cpu()
             action_dict = make_robot_action(action_tensor, dataset_features)
             reordered = torch.tensor([action_dict[k] for k in ordered_action_keys])

@@ -83,17 +83,27 @@ class PI05Config(PreTrainedConfig):
     subtask_decode_temperature: float = 0.0
     subtask_decode_top_p: float = 1.0
     subtask_decode_top_k: int = 0
-    # Fixed subtask strings for post-processing ("postprocess") or future constrained decode.
+    # Fixed subtask strings for post-processing ("postprocess") or constrained decode.
     subtask_candidates: list[str] | None = None
-    subtask_candidate_match: str = "postprocess"  # "postprocess" | "none"
+    subtask_candidate_match: str = "constrained"  # "constrained" | "postprocess" | "none"
     # Scheduled sampling: replace GT subtask tokens in the action prefix with model predictions.
     subtask_scheduled_sampling_prob: float = 0.0
+    subtask_scheduled_sampling_warmup_steps: int = 0
+    subtask_scheduled_sampling_ramp_steps: int = 0
+    subtask_scheduled_sampling_max_prob: float | None = None
     # Training mode: "joint" | "subtask_only" | "action_only"
     subtask_train_mode: str = "joint"
     # Use Pi05SubtaskTokenizerProcessorStep at inference without subtask CE (hierarchical decode).
     hierarchical_inference: bool = False
     # Optional lower LR for VLM language tower when enable_subtask_loss (requires pi05-adamw optimizer).
     optimizer_lr_language: float | None = None
+    # Stop action-expert flow-matching gradients from updating the VLM backbone (KI paper Eq. 5-6).
+    # ``None`` auto-enables when ``enable_subtask_loss=True``; set explicitly to override.
+    enable_knowledge_insulation: bool | None = None
+    # Inverse-frequency frame sampling for subtask labels (requires dataset ``subtask`` column).
+    balance_subtask_sampling: bool = False
+    # Inverse-frequency episode sampling across ``task_index`` values.
+    balance_task_sampling: bool = False
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -150,19 +160,25 @@ class PI05Config(PreTrainedConfig):
                 f"Invalid subtask_train_mode: {self.subtask_train_mode}. "
                 "Expected 'joint', 'subtask_only', or 'action_only'."
             )
-        if self.subtask_candidate_match not in ("postprocess", "none"):
+        if self.subtask_candidate_match not in ("constrained", "postprocess", "none"):
             raise ValueError(
                 f"Invalid subtask_candidate_match: {self.subtask_candidate_match}. "
-                "Expected 'postprocess' or 'none'."
+                "Expected 'constrained', 'postprocess', or 'none'."
             )
+        if self.subtask_scheduled_sampling_prob < 0.0 or self.subtask_scheduled_sampling_prob > 1.0:
+            raise ValueError(
+                f"subtask_scheduled_sampling_prob must be in [0, 1], got {self.subtask_scheduled_sampling_prob}"
+            )
+        max_prob = self.subtask_scheduled_sampling_max_prob
+        if max_prob is not None and (max_prob < 0.0 or max_prob > 1.0):
+            raise ValueError(f"subtask_scheduled_sampling_max_prob must be in [0, 1], got {max_prob}")
         if self.enable_subtask_loss and self.train_expert_only:
-            import warnings
-
-            warnings.warn(
+            raise ValueError(
                 "enable_subtask_loss=True with train_expert_only=True freezes the VLM; "
-                "subtask CE cannot update language weights. Consider train_expert_only=False.",
-                stacklevel=2,
+                "subtask CE cannot update language weights. Set train_expert_only=False."
             )
+        if self.enable_knowledge_insulation is None:
+            self.enable_knowledge_insulation = self.enable_subtask_loss
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""

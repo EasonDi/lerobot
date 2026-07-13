@@ -52,6 +52,7 @@ from lerobot.utils.constants import (
 from lerobot.utils.import_utils import _transformers_available
 
 from .configuration_pi05 import PI05Config
+from .subtask_decode_utils import normalize_token_offset_mapping
 
 if _transformers_available:
     from transformers import AutoTokenizer
@@ -156,11 +157,7 @@ class Pi05SubtaskTokenizerProcessorStep(ProcessorStep):
             return_offsets_mapping=True,
         )
         offsets = enc["offset_mapping"]
-        if isinstance(offsets, torch.Tensor):
-            return [(int(s), int(e)) for s, e in offsets.tolist()]
-        if offsets and isinstance(offsets[0], (list, tuple)):
-            return [(int(s), int(e)) for s, e in offsets[0]]
-        return [(int(s), int(e)) for s, e in offsets]
+        return normalize_token_offset_mapping(offsets)
 
     def _build_training_masks(
         self, prefix: str, subtask: str, input_ids: list[int], attention_mask: list[int]
