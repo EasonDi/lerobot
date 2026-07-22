@@ -605,10 +605,12 @@ def make_policy(
         from lerobot.policies.pi05.configuration_pi05 import PI05Config
         from lerobot.policies.pi05.subtask_config_utils import (
             apply_pi05_subtask_dataset_defaults,
+            validate_pi05_subtask_dataset,
             warn_pi05_subtask_config_mismatch,
         )
 
         if isinstance(cfg, PI05Config) and ds_meta is not None:
+            validate_pi05_subtask_dataset(cfg, ds_meta)
             apply_pi05_subtask_dataset_defaults(cfg, ds_meta)
         if isinstance(cfg, PI05Config) and cfg.pretrained_path:
             warn_pi05_subtask_config_mismatch(cfg, cfg.pretrained_path)

@@ -78,7 +78,7 @@ from lerobot.utils.utils import init_logging
 from lerobot.utils.visualization_utils import init_rerun
 
 logger = logging.getLogger(__name__)
-
+    
 
 @parser.wrap()
 def deploy(cfg: DeployConfig) -> None:

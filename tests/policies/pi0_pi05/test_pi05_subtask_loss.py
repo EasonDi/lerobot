@@ -249,6 +249,79 @@ def test_effective_subtask_weight_ramp():
     assert policy._effective_subtask_weight() == 1.0
 
 
+def test_truncate_tokens_before_subtask():
+    from lerobot.policies.pi05.subtask_decode_utils import truncate_tokens_before_subtask
+
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 0], [9, 8, 7, 6, 0, 0]])
+    masks = torch.tensor([[True, True, True, True, True, False], [True, True, True, True, False, False]])
+    loss = torch.tensor(
+        [[False, False, True, True, True, False], [False, True, True, True, False, False]]
+    )
+    ar = torch.tensor([[0, 0, 1, 1, 1, 0], [0, 1, 1, 1, 0, 0]], dtype=torch.int32)
+
+    out_t, out_m, out_ar = truncate_tokens_before_subtask(tokens, masks, loss, ar)
+    assert out_t[0, :2].tolist() == [1, 2]
+    assert out_t[0, 2:].tolist() == [0, 0, 0, 0]
+    assert out_m[0].tolist() == [True, True, False, False, False, False]
+    assert out_ar[0].tolist() == [0, 0, 0, 0, 0, 0]
+    assert out_t[1, :1].tolist() == [9]
+    assert out_m[1].tolist() == [True, False, False, False, False, False]
+
+
+def test_scheduled_sampling_truncates_before_generate(monkeypatch):
+    """SS must regenerate from Action: boundary, not append after GT subtask."""
+    config = PI05Config(enable_subtask_loss=True, subtask_scheduled_sampling_prob=1.0)
+    model = PI05Pytorch.__new__(PI05Pytorch)
+    model.config = config
+    model.training = True
+
+    calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _fake_generate(images, img_masks, tokens, masks, max_steps=None):
+        calls.append((tokens.clone(), masks.clone()))
+        return tokens, masks, "pred", torch.zeros_like(masks, dtype=torch.int32), None
+
+    monkeypatch.setattr(model, "generate_subtask_tokens", _fake_generate)
+
+    tokens = torch.tensor([[11, 12, 13, 14, 15, 0]])
+    masks = torch.tensor([[True, True, True, True, True, False]])
+    loss = torch.tensor([[False, False, True, True, True, False]])
+    ar = torch.tensor([[0, 0, 1, 1, 1, 0]], dtype=torch.int32)
+
+    out_tokens, out_masks, out_ar, applied = model._maybe_apply_scheduled_sampling(
+        images=None,
+        img_masks=None,
+        tokens=tokens,
+        masks=masks,
+        token_ar_mask=ar,
+        token_loss_mask=loss,
+        scheduled_sampling_prob=1.0,
+    )
+    assert applied is True
+    assert len(calls) == 1
+    gen_tokens, gen_masks = calls[0]
+    assert gen_tokens[0, :2].tolist() == [11, 12]
+    assert gen_tokens[0, 2:].tolist() == [0, 0, 0, 0]
+    assert gen_masks[0].tolist() == [True, True, False, False, False, False]
+    assert out_tokens is gen_tokens or torch.equal(out_tokens, gen_tokens)
+    assert out_masks.shape == masks.shape
+    assert out_ar is not None
+
+
+def test_validate_pi05_subtask_dataset_requires_column():
+    from types import SimpleNamespace
+
+    from lerobot.policies.pi05.subtask_config_utils import validate_pi05_subtask_dataset
+
+    cfg = PI05Config(enable_subtask_loss=True)
+    meta = SimpleNamespace(features={"observation.state": {}, "action": {}})
+    with pytest.raises(ValueError, match="subtask"):
+        validate_pi05_subtask_dataset(cfg, meta)
+
+    meta_ok = SimpleNamespace(features={"subtask": {}, "observation.state": {}})
+    validate_pi05_subtask_dataset(cfg, meta_ok)
+
+
 def test_normalize_token_offset_mapping_single_and_batch():
     from lerobot.policies.pi05.subtask_decode_utils import normalize_token_offset_mapping
 

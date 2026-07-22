@@ -91,6 +91,7 @@ def make_pi05_training_sampler(
     cfg: PI05Config,
     *,
     drop_n_last_frames: int = 0,
+    seed: int = 0,
 ):
     """Build an episode-aware sampler, optionally with subtask/task balancing for PI05."""
     episode_sampler = EpisodeAwareSampler(
@@ -99,6 +100,8 @@ def make_pi05_training_sampler(
         episode_indices_to_use=dataset.episodes,
         drop_n_last_frames=drop_n_last_frames,
         shuffle=False,
+        seed=seed,
+        absolute_to_relative_idx=getattr(dataset, "absolute_to_relative_idx", None),
     )
     if not cfg.balance_subtask_sampling and not cfg.balance_task_sampling:
         episode_sampler.shuffle = True
@@ -128,7 +131,21 @@ def make_pi05_training_sampler(
         episode_sampler.indices,
         weights,
         shuffle=True,
+        seed=seed,
     )
+
+
+def validate_pi05_subtask_dataset(cfg: PI05Config, ds_meta: LeRobotDatasetMetadata) -> None:
+    """Fail fast when subtask training is enabled but the dataset lacks labels."""
+    if not cfg.enable_subtask_loss:
+        return
+    if cfg.subtask_key not in ds_meta.features:
+        available = sorted(ds_meta.features)
+        raise ValueError(
+            f"PI05 enable_subtask_loss=True requires '{cfg.subtask_key}' in the dataset features, "
+            f"available: {available}. Annotate with lerobot-annotate-subtask or record with a "
+            "subtask column before training."
+        )
 
 
 def warn_pi05_subtask_config_mismatch(runtime_cfg: PI05Config, checkpoint_path: str | Path) -> None:

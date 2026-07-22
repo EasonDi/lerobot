@@ -198,3 +198,31 @@ def last_valid_lang_indices(lang_masks: Tensor, num_image_tokens: int) -> Tensor
     """Index of the last valid language token in the prefix output, per batch row."""
     counts = lang_masks.long().sum(dim=1).clamp(min=1)
     return num_image_tokens + counts - 1
+
+
+def truncate_tokens_before_subtask(
+    tokens: Tensor,
+    masks: Tensor,
+    token_loss_mask: Tensor,
+    token_ar_mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Zero language slots from the first supervised subtask token onward.
+
+    Training batches already contain the full ``Action: {gt}\\n`` sequence. Scheduled
+    sampling must regenerate that span from the ``Action:`` boundary, so this helper
+    restores the inference-time prefix used by :meth:`generate_subtask_tokens`.
+    """
+    out_tokens = tokens.clone()
+    out_masks = masks.clone()
+    out_ar = token_ar_mask.clone() if token_ar_mask is not None else None
+    batch_size = tokens.shape[0]
+    for batch_idx in range(batch_size):
+        supervised = token_loss_mask[batch_idx].nonzero(as_tuple=False)
+        if supervised.numel() == 0:
+            continue
+        start = int(supervised[0].item())
+        out_tokens[batch_idx, start:] = 0
+        out_masks[batch_idx, start:] = False
+        if out_ar is not None:
+            out_ar[batch_idx, start:] = 0
+    return out_tokens, out_masks, out_ar

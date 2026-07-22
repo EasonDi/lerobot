@@ -67,6 +67,7 @@ from .subtask_decode_utils import (
     mask_logits_to_allowed,
     sample_next_token,
     should_stop_subtask_decode,
+    truncate_tokens_before_subtask,
 )
 
 
@@ -973,22 +974,76 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         token_ar_mask: Tensor | None,
         token_loss_mask: Tensor | None,
         scheduled_sampling_prob: float,
-    ) -> tuple[Tensor, Tensor, Tensor | None]:
-        """Replace GT subtask tokens with model predictions for the action prefix (training only)."""
+    ) -> tuple[Tensor, Tensor, Tensor | None, bool]:
+        """Replace GT subtask tokens with model predictions for the action prefix (training only).
+
+        Returns ``(tokens, masks, ar_mask, applied)``. When ``applied`` is True the returned
+        language sequence was regenerated from the ``Action:`` boundary; the caller should keep
+        teacher-forcing CE on the original GT tokens.
+        """
         if (
             not self.training
             or scheduled_sampling_prob <= 0.0
             or token_loss_mask is None
             or not token_loss_mask.any()
         ):
-            return tokens, masks, token_ar_mask
+            return tokens, masks, token_ar_mask, False
         if torch.rand(1, device=tokens.device).item() >= scheduled_sampling_prob:
-            return tokens, masks, token_ar_mask
+            return tokens, masks, token_ar_mask, False
 
-        pred_tokens, pred_masks, _text, pred_ar_mask, _cache = self.generate_subtask_tokens(
-            images, img_masks, tokens, masks
+        truncated_tokens, truncated_masks, _ = truncate_tokens_before_subtask(
+            tokens, masks, token_loss_mask, token_ar_mask
         )
-        return pred_tokens, pred_masks, pred_ar_mask
+        pred_tokens, pred_masks, _text, pred_ar_mask, _cache = self.generate_subtask_tokens(
+            images, img_masks, truncated_tokens, truncated_masks
+        )
+        return pred_tokens, pred_masks, pred_ar_mask, True
+
+    def _forward_joint_prefix_suffix(
+        self,
+        images,
+        img_masks,
+        tokens: Tensor,
+        masks: Tensor,
+        token_ar_mask: Tensor | None,
+        suffix_embs: Tensor,
+        suffix_pad_masks: Tensor,
+        suffix_att_masks: Tensor,
+        adarms_cond: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Run one joint PaliGemma + expert forward; return ``(prefix_out, action_chunk_out)``."""
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, tokens, masks, lang_att_masks=token_ar_mask
+        )
+
+        joint_dtype = self._joint_attention_dtype()
+        # Clone so dual SS+CE forwards do not alias into each other's dtype casts.
+        suffix_embs = suffix_embs.to(dtype=joint_dtype)
+        if prefix_embs.dtype != joint_dtype:
+            prefix_embs = prefix_embs.to(dtype=joint_dtype)
+
+        pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+
+        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        position_ids = torch.cumsum(pad_masks, dim=1) - 1
+        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
+
+        def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
+            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
+                attention_mask=att_2d_masks_4d,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, suffix_embs],
+                use_cache=False,
+                adarms_cond=[None, adarms_cond],
+            )
+            return prefix_out, suffix_out
+
+        prefix_out, suffix_out = self._apply_checkpoint(
+            forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
+        )
+        return prefix_out, suffix_out[:, -self.config.chunk_size :]
 
     def forward(
         self,
@@ -1006,11 +1061,18 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         compute_action_loss: bool = True,
     ) -> tuple[Tensor, Tensor | None]:
         """Do a full training forward pass and compute action (+ optional subtask) loss."""
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+
         action_tokens = tokens
         action_masks = masks
         action_ar_mask = token_ar_mask
+        ss_applied = False
         if compute_action_loss:
-            action_tokens, action_masks, action_ar_mask = self._maybe_apply_scheduled_sampling(
+            action_tokens, action_masks, action_ar_mask, ss_applied = self._maybe_apply_scheduled_sampling(
                 images,
                 img_masks,
                 tokens,
@@ -1020,45 +1082,47 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 scheduled_sampling_prob,
             )
 
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
-
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, action_tokens, action_masks, lang_att_masks=action_ar_mask
-        )
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
-
-        joint_dtype = self._joint_attention_dtype()
-        if suffix_embs.dtype != joint_dtype:
-            suffix_embs = suffix_embs.to(dtype=joint_dtype)
-        if prefix_embs.dtype != joint_dtype:
-            prefix_embs = prefix_embs.to(dtype=joint_dtype)
-
-        pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-        position_ids = torch.cumsum(pad_masks, dim=1) - 1
-
-        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
-
-        def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
-                attention_mask=att_2d_masks_4d,
-                position_ids=position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, suffix_embs],
-                use_cache=False,
-                adarms_cond=[None, adarms_cond],
+        need_subtask_loss = token_loss_mask is not None
+        # When SS fires, keep teacher-forcing CE on GT tokens and condition actions on predictions.
+        if ss_applied and need_subtask_loss:
+            prefix_out, _ = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                token_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
             )
-            return prefix_out, suffix_out
-
-        prefix_out, suffix_out = self._apply_checkpoint(
-            forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
-        )
-
-        suffix_out = suffix_out[:, -self.config.chunk_size :]
+            subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+            _, suffix_out = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                action_tokens,
+                action_masks,
+                action_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
+            )
+        else:
+            prefix_out, suffix_out = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                action_tokens,
+                action_masks,
+                action_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
+            )
+            subtask_loss = None
+            if need_subtask_loss:
+                subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
 
         def action_out_proj_func(suffix_out):
             return self._apply_action_out_proj(suffix_out)
@@ -1067,10 +1131,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         action_loss = F.mse_loss(u_t, v_t, reduction="none")
         if not compute_action_loss:
             action_loss = action_loss.detach() * 0.0
-
-        subtask_loss = None
-        if token_loss_mask is not None:
-            subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
 
         return action_loss, subtask_loss
 

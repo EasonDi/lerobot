@@ -34,9 +34,13 @@ Then run this client (robot I/O only):
     uv run python examples/crp_lingbot_deploy.py \\
         --lingbot_root ~/lingbot-vla \\
         --host 127.0.0.1 --port 8006 \\
-        --robot_port /dev/ttyUSB0 \\
+        --robot_port 192.168.0.100 \\
         --task "insert the blue tube" \\
         --top_camera 0 --wrist_camera 2
+
+``--host`` / ``--port`` talk to the LingBot WebSocket server. ``--robot_port`` is the CRP
+controller IP (Ethernet; passed to ``CrpRobotPy.connect``, default ``192.168.0.100``),
+not a USB serial device.
 
 Observation keys must match ``configs/robot_configs/crp_arm.yaml`` on the LingBot side
 (``observation.images.top`` / ``wrist``, 6-D ``observation.state``, 7-D action placeholder).
@@ -72,7 +76,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--host", type=str, default="127.0.0.1", help="WebSocket server host.")
     parser.add_argument("--port", type=int, default=8006, help="WebSocket server port.")
-    parser.add_argument("--robot_port", type=str, default="/dev/ttyUSB0", help="CRP serial port.")
+    parser.add_argument(
+        "--robot_port",
+        type=str,
+        default="192.168.0.100",
+        help="CRP controller IP (Ethernet; CrpRobotPy.connect).",
+    )
     parser.add_argument(
         "--task",
         type=str,
@@ -282,7 +291,7 @@ def main() -> None:
         print(
             "\n=== LingBot CRP deploy ===\n"
             f"  server:     ws://{args.host}:{args.port}\n"
-            f"  robot port: {args.robot_port}\n"
+            f"  robot IP:   {args.robot_port}\n"
             f"  task:       {args.task!r}\n"
             f"  cameras:    top={args.top_camera}, wrist={args.wrist_camera}\n"
             "Ensure workspace is clear and e-stop is reachable.\n"

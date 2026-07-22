@@ -21,7 +21,7 @@ import time
 
 import cv2
 
-from lerobot.common.control_utils import is_headless
+from lerobot.utils.keyboard_input import is_headless
 
 from .annotator_session import AnnotatorConfig, AnnotatorSession
 from .episode_loader import frame_from_timeline_click, load_frame_cameras

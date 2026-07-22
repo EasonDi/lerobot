@@ -161,7 +161,12 @@ class EpisodeAwareSampler:
 
 
 class EpisodeAwareWeightedSampler:
-    """Episode-filtered sampler with optional inverse-frequency frame weights."""
+    """Episode-filtered sampler with optional inverse-frequency frame weights.
+
+    When ``shuffle=True``, each epoch draws ``num_samples`` indices with replacement from a
+    ``torch.Generator`` seeded by ``(seed, epoch)``, so resume via ``state_dict`` /
+    ``load_state_dict`` is sample-exact (same assumptions as :class:`EpisodeAwareSampler`).
+    """
 
     def __init__(
         self,
@@ -170,6 +175,7 @@ class EpisodeAwareWeightedSampler:
         *,
         shuffle: bool = True,
         num_samples: int | None = None,
+        seed: int = 0,
     ):
         if len(indices) != len(weights):
             raise ValueError(
@@ -181,18 +187,46 @@ class EpisodeAwareWeightedSampler:
         self.weights = torch.as_tensor(weights, dtype=torch.double)
         self.shuffle = shuffle
         self.num_samples = num_samples if num_samples is not None else len(indices)
+        self.seed = seed
+        self._epoch = 0
+        self._start_index = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = epoch
+
+    def state_dict(self) -> dict:
+        return {"epoch": self._epoch, "start_index": self._start_index}
+
+    def load_state_dict(self, state: dict) -> None:
+        self._epoch = state["epoch"]
+        self._start_index = state["start_index"]
+
+    def _epoch_generator(self, epoch: int) -> torch.Generator:
+        epoch_seed = int(np.random.SeedSequence([self.seed, epoch]).generate_state(1, dtype=np.uint64)[0])
+        return torch.Generator().manual_seed(epoch_seed)
 
     def __iter__(self) -> Iterator[int]:
+        epoch, start = self._epoch, self._start_index
+        self._epoch += 1
+        self._start_index = 0
+        return self._iter_epoch(epoch, start)
+
+    def _iter_epoch(self, epoch: int, start: int) -> Iterator[int]:
         if self.shuffle:
             weighted = torch.utils.data.WeightedRandomSampler(
                 weights=self.weights,
                 num_samples=self.num_samples,
                 replacement=True,
+                generator=self._epoch_generator(epoch),
             )
-            for position in weighted:
+            for sample_idx, position in enumerate(weighted):
+                if sample_idx < start:
+                    continue
                 yield self.indices[int(position)]
             return
-        for idx in self.indices:
+        for sample_idx, idx in enumerate(self.indices):
+            if sample_idx < start:
+                continue
             yield idx
 
     def __len__(self) -> int:

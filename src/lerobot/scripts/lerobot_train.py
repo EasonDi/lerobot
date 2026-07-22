@@ -51,12 +51,16 @@ from lerobot.configs import JobConfig, parser
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import EpisodeAwareSampler, compute_sampler_state
 from lerobot.datasets.factory import make_train_eval_datasets
+from lerobot.datasets.sampler import EpisodeAwareWeightedSampler
 from lerobot.envs import close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
-from lerobot.policies.pi05.subtask_config_utils import should_rebuild_pi05_processors_from_config
+from lerobot.policies.pi05.subtask_config_utils import (
+    should_rebuild_pi05_processors_from_config,
+    validate_pi05_subtask_dataset,
+)
 from lerobot.rewards import make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.import_utils import register_third_party_plugins
@@ -266,6 +270,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     if not is_main_process:
         dataset, eval_dataset = make_train_eval_datasets(cfg)
 
+    if isinstance(cfg.policy, PI05Config):
+        validate_pi05_subtask_dataset(cfg.policy, dataset.meta)
+
     # Create environment used for evaluating checkpoints during training on simulation data.
     # On real-world data, no need to create an environment as evaluations are done outside train.py,
     # using the eval.py instead, with gym_dora environment and dora-rs.
@@ -401,6 +408,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         step, optimizer, lr_scheduler = load_training_state(
             cfg.checkpoint_path, optimizer, lr_scheduler, load_optimizer=not is_fsdp
         )
+        # Sync PI05 subtask warmup/ramp counters with the resumed optimization step.
+        if hasattr(policy, "_train_step"):
+            policy._train_step = step
 
     num_learnable_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     num_total_params = sum(p.numel() for p in policy.parameters())
@@ -438,6 +448,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 dataset,
                 cfg.policy,
                 drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
+                seed=cfg.seed if cfg.seed is not None else 0,
             )
         else:
             sampler = EpisodeAwareSampler(
@@ -450,7 +461,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 absolute_to_relative_idx=dataset.absolute_to_relative_idx,
             )
         if cfg.resume and step > 0:
-            if isinstance(sampler, EpisodeAwareSampler):
+            if isinstance(sampler, (EpisodeAwareSampler, EpisodeAwareWeightedSampler)):
                 # The resume offset depends on the (num_processes, batch_size) that produced `step`, so
                 # use the values recorded in the checkpoint (falling back to the current ones for older
                 # ckpts that did not store them).
@@ -479,8 +490,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     )
             elif is_main_process:
                 logging.warning(
-                    "Resuming PI05 balanced sampling without sample-exact data order; "
-                    "EpisodeAwareWeightedSampler does not support checkpoint resume offsets yet."
+                    "Resuming without sample-exact data order for sampler type %s.",
+                    type(sampler).__name__,
                 )
     else:
         shuffle = True

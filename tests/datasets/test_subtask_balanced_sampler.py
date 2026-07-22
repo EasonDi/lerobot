@@ -74,10 +74,20 @@ def test_compute_balanced_frame_weights_task():
 
 
 def test_episode_aware_weighted_sampler_yields_indices():
-    sampler = EpisodeAwareWeightedSampler([10, 11, 12], [1.0, 2.0, 1.0], shuffle=True, num_samples=6)
+    sampler = EpisodeAwareWeightedSampler([10, 11, 12], [1.0, 2.0, 1.0], shuffle=True, num_samples=6, seed=0)
     samples = list(sampler)
     assert len(samples) == 6
     assert all(sample in {10, 11, 12} for sample in samples)
+
+
+def test_episode_aware_weighted_sampler_resume_is_sample_exact():
+    reference = EpisodeAwareWeightedSampler([10, 11, 12, 13], [1.0, 2.0, 1.0, 3.0], shuffle=True, seed=7)
+    full = list(reference)
+    assert len(full) == 4
+
+    resumed = EpisodeAwareWeightedSampler([10, 11, 12, 13], [1.0, 2.0, 1.0, 3.0], shuffle=True, seed=7)
+    resumed.load_state_dict({"epoch": 0, "start_index": 2})
+    assert list(resumed) == full[2:]
 
 
 def test_compute_balanced_frame_weights_requires_subtask_column():
