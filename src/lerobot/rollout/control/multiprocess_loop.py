@@ -138,13 +138,17 @@ def multiprocess_control_loop(
                 obs_raw = _get_robot_observation(robot, include_images=False)
                 obs_processed = processors.robot_observation_processor(obs_raw)
 
-                if is_mp_sync:
+                # Chunk-FIFO sync: only capture cameras / enqueue when the action
+                # buffer is at or below the refill threshold.  Enqueuing every
+                # tick would burn through ACT's internal queue (or overwrite
+                # latest-action) and skip intermediate trajectory steps.
+                if is_mp_sync and engine.needs_observation():
                     try:
                         obs_for_policy = _get_robot_observation(robot, include_images=True)
                         obs_policy_processed = processors.robot_observation_processor(obs_for_policy)
                         cached_obs_processed = obs_policy_processed
                         obs_frame = build_dataset_frame(features, obs_policy_processed, prefix=OBS_STR)
-                        engine.get_action(obs_frame)
+                        engine.enqueue_observation(obs_frame)
                     except Exception as e:
                         logger.warning("Failed to enqueue observation for inference: %s", e)
 
@@ -152,13 +156,12 @@ def multiprocess_control_loop(
                 if is_rtc:
                     # RTC pops from the action queue; policy obs are captured at the inference boundary.
                     action_tensor = engine.get_action(None)
+                elif is_mp_sync:
+                    action_tensor = engine.pop_action()
                 else:
                     obs_for_frame = cached_obs_processed if cached_obs_processed is not None else obs_processed
                     obs_frame = build_dataset_frame(features, obs_for_frame, prefix=OBS_STR)
-                    if is_mp_sync:
-                        action_tensor = engine.read_latest_action()
-                    else:
-                        action_tensor = engine.get_action(obs_frame)
+                    action_tensor = engine.get_action(obs_frame)
                 if action_tensor is not None:
                     interpolator.add(action_tensor)
 

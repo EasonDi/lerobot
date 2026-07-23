@@ -262,7 +262,9 @@ class RolloutConfig:
     compile_warmup_inferences: int = 2
 
     # When True and ``--inference.type=sync``, run policy inference in a spawn
-    # subprocess so the control loop keeps a stable ``send_action`` rate.
+    # subprocess.  The worker pushes ``predict_action_chunk`` steps into a FIFO
+    # consumed one-per-tick so ``send_action`` stays non-blocking without
+    # skipping intermediate actions (see MultiprocessSyncInferenceEngine).
     multiprocess_sync_inference: bool = False
 
     def __post_init__(self):
@@ -393,6 +395,7 @@ class DeployConfig(RolloutConfig):
     strategy: RolloutStrategyConfig = field(default_factory=DeployStrategyConfig)
 
     # Use ``--inference.type=rtc`` for slow VLAs (Pi0, SmolVLA, XVLA); ``sync`` for ACT.
+    # Sync + multiprocess uses predict_action_chunk → FIFO (not latest-action overwrite).
     inference: InferenceEngineConfig = field(default_factory=RTCInferenceConfig)
 
     multiprocess_sync_inference: bool = True

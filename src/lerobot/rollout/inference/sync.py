@@ -39,12 +39,11 @@ logger = logging.getLogger(__name__)
 # rejected at context-build time today; RTC postprocesses the whole chunk and
 # is unaffected.
 #
-# Candidate fix: drive the policy via ``predict_action_chunk`` and serve a
-# local FIFO of postprocessed actions.  Eliminates drift by construction and
-# saves per-tick pre/post work, but bypasses ``select_action`` — needs
-# fallbacks for SAC (raises), ACT temporal ensembling (ensembler lives in
-# ``select_action``), and Diffusion-family (obs-history queues populated as a
-# side effect of ``select_action``).
+# Multiprocess sync deploy uses ``predict_action_chunk`` + FIFO in
+# ``multiprocess_sync.py`` (with temporal-ensembling falling back to
+# ``select_action``).  Inline sync still uses ``select_action`` so ACT's
+# internal queue is consumed once per control tick when
+# ``multiprocess_sync_inference=false``.
 
 
 class SyncInferenceEngine(InferenceEngine):
@@ -53,6 +52,9 @@ class SyncInferenceEngine(InferenceEngine):
     ``get_action`` runs the full policy pipeline (pre/post-processor +
     ``select_action``) on the given observation frame and returns a
     CPU action tensor reordered to match the dataset action keys.
+
+    For non-blocking deploy with action-chunking policies, prefer
+    multiprocess sync (chunk FIFO) or RTC instead of this inline engine.
     """
 
     def __init__(
