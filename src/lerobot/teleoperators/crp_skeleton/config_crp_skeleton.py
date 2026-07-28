@@ -14,12 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from lerobot.robots.crp_humanoid._ti5_ros import (
     HAND_FINGERS_PER_SIDE_DEFAULT,
     NUM_BODY_MOTORS_DEFAULT,
-    default_dataset_action_keys,
 )
 
 from ..config import TeleoperatorConfig
@@ -50,9 +49,3 @@ class CRPSkeletonConfig(TeleoperatorConfig):
 
     ros_node_name: str = ""
     ros_namespace: str = ""
-
-    stub_action_keys: tuple[str, ...] = field(
-        default_factory=lambda: default_dataset_action_keys(
-            NUM_BODY_MOTORS_DEFAULT, HAND_FINGERS_PER_SIDE_DEFAULT
-        )
-    )

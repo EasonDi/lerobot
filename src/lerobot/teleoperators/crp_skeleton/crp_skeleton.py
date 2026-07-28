@@ -61,7 +61,7 @@ class CRPSkeleton(Teleoperator):
         self._all_action_keys = config.ros_action_keys or default_dataset_action_keys(
             config.num_body_motors, config.hand_fingers_per_side
         )
-        self._action_keys = config.ros_action_keys or config.stub_action_keys
+        self._action_keys = self._all_action_keys
         self._action_lock = threading.Lock()
         self._last_action: dict[str, float] = dict.fromkeys(self._all_action_keys, 0.0)
 
@@ -172,8 +172,8 @@ class CRPSkeleton(Teleoperator):
         if not self._ros_configured and not self._warned_stub_action:
             self._warned_stub_action = True
             logger.warning(
-                "%s: returning stub actions (clear motor_command_topic / "
-                "skillful_hand_command_topic for intentional stub mode).",
+                "%s: motor_command_topic and skillful_hand_command_topic are empty; "
+                "returning zero actions until ROS command topics are configured.",
                 self,
             )
 

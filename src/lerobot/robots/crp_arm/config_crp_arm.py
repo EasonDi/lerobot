@@ -24,40 +24,24 @@ from ..config import RobotConfig
 @RobotConfig.register_subclass("crp_arm")
 @dataclass
 class CRPArmConfig(RobotConfig):
-    # Port to connect to the arm
+    # Controller IPv4 (Ethernet) or legacy serial path passed to CrpRobotPy.connect.
     port: str
 
-    # ip: str = "192.168.0.100"
-    
-    # disable_torque_on_disconnect: bool = True
-
-    # `max_relative_target` limits the magnitude of the relative positional target vector for safety purposes.
-    # Set this to a positive scalar to have the same value for all motors, or a dictionary that maps motor
-    # names to the max_relative_target value for that motor.
-    max_relative_target: float | dict[str, float] | None = None
-
-    # cameras
-
-    #############################等待配置###############################
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
-    # Reserved for compatibility; ``CRPArm.get_observation`` uses synchronous ``cam.read()`` (not
-    # ``async_read``) so this timeout is unused.
-    camera_async_read_timeout_ms: float = 1500.0
-    # Retries after ``RuntimeError`` from synchronous ``read()`` (transient USB / driver glitches).
-    camera_async_read_retries: int = 2
+    # Retries after ``RuntimeError`` from synchronous ``cam.read()``.
+    camera_read_retries: int = 2
 
-    # Set to `True` for backward compatibility with previous policies/datasets
-    use_degrees: bool = False
-
-    # Adds ``gripper.pos`` to **action** (and ``get_observation`` raw dict), not to ``observation.state``
-    # (stays 6 joints) so SmolVLA / datasets match ``crp_record_omy`` (gripper in action only).
+    # Adds ``gripper.pos`` to action features (and observation raw dict), not observation.state.
     use_gripper_feature: bool = False
 
-    # If set, ``connect()`` applies ``set_speed_ratio`` after the arm is ready (e.g. 20 like ``crp_record_omy``).
+    # Applied in ``connect()`` when set (recording often uses 80; deploy often lower).
     speed_ratio_on_connect: int | None = None
 
-    # ``send_GJs`` register indices (must match controller / ``crp_record_omy``).
+    # ``send_GJs`` / ``send_GPs`` register indices (must match controller).
     gj_register_primary: int = 10
     gj_register_secondary_init: int = 20
-    # ``init_matrix`` row count and ``TrajectoryProcessor.max_joints`` (``crp_record_omy`` uses 5).
+    gp_register: int = 10
+    # Secondary GP register written only during EE/GP init (recording), not joint ``connect()``.
+    gp_register_secondary_init: int = 20
+    # ``init_matrix`` row count for both GJ (connect) and GP (EE streaming) buffers.
     gj_trajectory_group_size: int = 5

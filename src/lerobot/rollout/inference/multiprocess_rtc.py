@@ -367,8 +367,8 @@ class MultiprocessRTCInferenceEngine(InferenceEngine):
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
 
-                prev_inference_s = latency_tracker.max() or 0.0
-                prev_obs_capture_s = obs_capture_tracker.max() or 0.0
+                prev_inference_s = latency_tracker.p95() or 0.0
+                prev_obs_capture_s = obs_capture_tracker.p95() or 0.0
                 delay = compute_rtc_delay_steps(
                     prev_inference_s, prev_obs_capture_s, time_per_chunk
                 )

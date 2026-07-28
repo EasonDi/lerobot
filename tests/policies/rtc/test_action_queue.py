@@ -431,82 +431,38 @@ def test_merge_with_different_lengths():
     assert queue.qsize() == 35
 
 
-# merge() delay validation tests
+# merge() delay tests
 
 
-def test_merge_validates_delay_consistency(action_queue_rtc_enabled, sample_actions, caplog):
-    """Test merge() validates that real_delay matches action index difference."""
-    import logging
-
-    caplog.set_level(logging.WARNING)
-
-    # Initialize queue
-    action_queue_rtc_enabled.merge(sample_actions["short"], sample_actions["short"], real_delay=0)
-
-    # Consume 5 actions
-    for _ in range(5):
-        action_queue_rtc_enabled.get()
-
-    # Merge with mismatched delay (should log warning)
-    # We consumed 5 actions, so index is 5. If we pass action_index_before_inference=0,
-    # then indexes_diff=5, but if real_delay=3, it will warn
-    action_queue_rtc_enabled.merge(
-        sample_actions["original"],
-        sample_actions["processed"],
-        real_delay=3,
-        action_index_before_inference=0,
-    )
-
-    # Check warning was logged
-    assert "Indexes diff is not equal to real delay" in caplog.text
+def test_merge_uses_consumed_steps_not_latency_estimate(action_queue_rtc_enabled, sample_actions):
+    """With idx_before set, merge skips consumed steps even if real_delay disagrees."""
+    for wrong_delay in (3, 12):
+        q = action_queue_rtc_enabled
+        q.clear()
+        q.merge(sample_actions["short"], sample_actions["short"], real_delay=0)
+        for _ in range(5):
+            q.get()
+        q.merge(
+            sample_actions["original"],
+            sample_actions["processed"],
+            real_delay=wrong_delay,
+            action_index_before_inference=0,
+        )
+        assert q.qsize() == 45
+        first = q.get()
+        assert first is not None
+        torch.testing.assert_close(first, sample_actions["processed"][5])
 
 
-def test_merge_no_warning_when_delays_match(action_queue_rtc_enabled, sample_actions, caplog):
-    """Test merge() doesn't warn when delays are consistent."""
-    import logging
-
-    caplog.set_level(logging.WARNING)
-
-    # Initialize queue
-    action_queue_rtc_enabled.merge(sample_actions["short"], sample_actions["short"], real_delay=0)
-
-    # Consume 5 actions
-    for _ in range(5):
-        action_queue_rtc_enabled.get()
-
-    # Merge with matching delay
+def test_merge_falls_back_to_real_delay_without_index(action_queue_rtc_enabled, sample_actions):
+    """Without idx_before, merge uses real_delay (clamped to chunk length)."""
     action_queue_rtc_enabled.merge(
         sample_actions["original"],
         sample_actions["processed"],
         real_delay=5,
-        action_index_before_inference=0,
-    )
-
-    # Should not have warning
-    assert "Indexes diff is not equal to real delay" not in caplog.text
-
-
-def test_merge_skips_validation_when_action_index_none(action_queue_rtc_enabled, sample_actions, caplog):
-    """Test merge() skips delay validation when action_index_before_inference is None."""
-    import logging
-
-    caplog.set_level(logging.WARNING)
-
-    action_queue_rtc_enabled.merge(sample_actions["short"], sample_actions["short"], real_delay=0)
-
-    for _ in range(5):
-        action_queue_rtc_enabled.get()
-
-    # Pass None for action_index_before_inference
-    action_queue_rtc_enabled.merge(
-        sample_actions["original"],
-        sample_actions["processed"],
-        real_delay=999,  # Doesn't matter
         action_index_before_inference=None,
     )
-
-    # Should not warn (validation skipped)
-    assert "Indexes diff is not equal to real delay" not in caplog.text
+    assert action_queue_rtc_enabled.qsize() == 45
 
 
 # Thread safety tests
@@ -790,8 +746,11 @@ def test_typical_rtc_workflow(action_queue_rtc_enabled, sample_actions):
 
     assert action_queue_rtc_enabled.qsize() == 40
 
-    # Second inference with delay
+    # Second inference: mark index, then consume delay steps while "inferring"
     action_index_before = action_queue_rtc_enabled.get_action_index()
+    for _ in range(5):
+        action = action_queue_rtc_enabled.get()
+        assert action is not None
 
     action_queue_rtc_enabled.merge(
         sample_actions["original"],
@@ -800,7 +759,7 @@ def test_typical_rtc_workflow(action_queue_rtc_enabled, sample_actions):
         action_index_before_inference=action_index_before,
     )
 
-    # Queue should be replaced, minus delay
+    # Queue should be replaced, minus the 5 steps consumed during inference
     assert action_queue_rtc_enabled.qsize() == 45
     assert action_queue_rtc_enabled.get_action_index() == 0
 

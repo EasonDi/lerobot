@@ -219,28 +219,11 @@ class ActionQueue:
     def _check_and_resolve_delays(
         self, real_delay: int, action_index_before_inference: int | None = None
     ) -> int:
-        """Validate that computed delays match expectations.
+        """How many leading steps of the new chunk to discard after inference.
 
-        Compares the delay computed from inference latency with the actual
-        number of actions consumed during inference.
-
-        Args:
-            real_delay: Delay computed from inference latency.
-            action_index_before_inference: Action index when inference started.
-
-        Returns:
-            int: Delay to use.
+        When ``action_index_before_inference`` is set, use steps actually consumed
+        from the prior plan.  ``real_delay`` is only a fallback without that index.
         """
-        effective_delay = max(0, real_delay)
-
         if action_index_before_inference is not None:
-            indexes_diff = max(0, self.last_index - action_index_before_inference)
-            if indexes_diff != real_delay:
-                logger.warning(
-                    "Indexes diff is not equal to real delay. indexes_diff=%d, real_delay=%d",
-                    indexes_diff,
-                    real_delay,
-                )
-                return real_delay
-
-        return effective_delay
+            return max(0, self.last_index - action_index_before_inference)
+        return max(0, int(real_delay))

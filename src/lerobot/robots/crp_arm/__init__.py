@@ -16,6 +16,6 @@
 
 from ._sdk import ensure_crp_sdk_loaded
 from .config_crp_arm import CRPArmConfig
-from .crp_arm import CRPArm
+from .crp_arm import CRPArm, resolve_crp_joint_value
 
-__all__ = ["CRPArm", "CRPArmConfig", "ensure_crp_sdk_loaded"]
+__all__ = ["CRPArm", "CRPArmConfig", "ensure_crp_sdk_loaded", "resolve_crp_joint_value"]

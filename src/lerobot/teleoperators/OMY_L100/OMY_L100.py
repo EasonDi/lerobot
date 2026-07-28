@@ -84,15 +84,6 @@ class OMYL100(Teleoperator):
         self._ros_running = False
         self._last_joint_state = None
         self._joint_lock = threading.Lock()
-        # Set together with ``_last_joint_state`` in the JointState callback (same clock as ``time.perf_counter()``).
-        self._last_joint_recv_mono: float | None = None
-        self._last_joint_recv_seq: int = 0
-        # After ``get_action()``: source of the returned dict (for E2E latency to CRP).
-        self._action_source_recv_mono: float | None = None
-        self._action_source_recv_seq: int = 0
-        # Gap between the last two JointState callbacks (ms); updated in callback (GIL / spin health).
-        self._prev_joint_cb_mono: float | None = None
-        self._last_joint_cb_interval_ms: float = 0.0
         # Optional ``geometry_msgs/PoseStamped`` or ``Pose`` (FK EE from collision / manipulator node).
         self._ee_pose_lock = threading.Lock()
         self._last_ee_pose = None
@@ -133,16 +124,8 @@ class OMYL100(Teleoperator):
         self._ros_node = rclpy.create_node(f"{self.name.lower()}_teleoperator_node")
 
         def _joint_cb(msg: JointState):
-            now = time.perf_counter()
             with self._joint_lock:
                 self._last_joint_state = msg
-                if self._prev_joint_cb_mono is not None:
-                    self._last_joint_cb_interval_ms = (now - self._prev_joint_cb_mono) * 1000
-                else:
-                    self._last_joint_cb_interval_ms = 0.0
-                self._prev_joint_cb_mono = now
-                self._last_joint_recv_mono = now
-                self._last_joint_recv_seq = self._last_joint_recv_seq + 1
 
         topic = getattr(self.config, "joint_states_topic", JOINT_STATES_TOPIC)
         self._ros_node.create_subscription(JointState, topic, _joint_cb, 10)
@@ -231,21 +214,17 @@ class OMYL100(Teleoperator):
         """Return latest joint positions from `sensor_msgs/JointState` (degrees when `use_degrees` is True).
 
         Only scans ``JointState`` for the arm (+ optional gripper) names. Avoids ``dict(zip(all names))``:
-        ``crp_record_omy`` polls this at ~500 Hz; a large ``JointState`` would otherwise allocate huge dicts
-        every call and starve other threads (cameras, control loops).
+        ``crp_record_omy_ee_inc`` polls this at ``CRP_GP_STREAM_HZ`` (100 Hz); a large ``JointState``
+        would otherwise allocate huge dicts every call and starve other threads (cameras, control loops).
         """
         with self._joint_lock:
             js = self._last_joint_state
-            recv_mono = self._last_joint_recv_mono
-            recv_seq = self._last_joint_recv_seq
 
         zeros = {f"{j}.pos": 0.0 for j in self.OMY_joints}
         if self.config.ros_gripper_joint_name:
             zeros["gripper.pos"] = 0.0
         if js is None:
             logger.debug(f"{self} no joint state received yet, returning zeros")
-            self._action_source_recv_mono = None
-            self._action_source_recv_seq = 0
             return zeros
 
         ros_joint_names = getattr(self.config, "ros_joint_names", ROS_JOINT_NAMES)
@@ -282,8 +261,6 @@ class OMYL100(Teleoperator):
             else:
                 action["gripper.pos"] = 0.0
 
-        self._action_source_recv_mono = recv_mono
-        self._action_source_recv_seq = recv_seq
         return action
 
     def get_ros_end_effector_xyz_rpy_deg(self) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
@@ -317,7 +294,7 @@ class OMYL100(Teleoperator):
 
     def disconnect(self) -> None:
         if not self.is_connected:
-            DeviceNotConnectedError(f"{self} is not connected.")
+            raise DeviceNotConnectedError(f"{self} is not connected.")
 
         # stop ROS spin thread and destroy node
         try:

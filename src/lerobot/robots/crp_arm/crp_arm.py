@@ -32,19 +32,21 @@ from ._sdk import import_crp_robot_py
 logger = logging.getLogger(__name__)
 
 
+def resolve_crp_joint_value(read_joints: dict[str, Any], motor: str) -> float:
+    """Look up one joint from CrpRobotPy ``read_joints()`` (key names vary by SDK)."""
+    candidates: list[str] = [motor, motor.upper(), motor.lower()]
+    if motor.startswith("j") and len(motor) >= 2 and motor[1:].isdigit():
+        n = motor[1:]
+        candidates.extend((f"joint{n}", f"Joint{n}"))
+    for k in candidates:
+        if k in read_joints:
+            return float(read_joints[k])
+    return 0.0
+
+
 def _six_joint_values_from_sdk_dict(crp_raw: dict[str, Any]) -> list[float]:
-    """Map ``read_joints()`` dict to ``[j1..j6]`` (same key fallbacks as ``crp_record_omy``)."""
-    out: list[float] = []
-    for i in range(1, 7):
-        motor = f"j{i}"
-        candidates = (motor, motor.upper(), motor.lower(), f"joint{i}", f"Joint{i}")
-        v = 0.0
-        for k in candidates:
-            if k in crp_raw:
-                v = float(crp_raw[k])
-                break
-        out.append(v)
-    return out
+    """Map ``read_joints()`` dict to ``[j1..j6]``."""
+    return [resolve_crp_joint_value(crp_raw, f"j{i}") for i in range(1, 7)]
 
 
 class CRPArm(Robot):
@@ -59,23 +61,19 @@ class CRPArm(Robot):
         CrpRobotPy, _ = import_crp_robot_py()
         self.crp_arm_robot = CrpRobotPy()
 
-        self.crp_joints = {    
-        "j1": float,
-        "j2": float, 
-        "j3": float,
-        "j4": float,
-        "j5": float,
-        "j6": float,
+        self.crp_joints = {
+            "j1": float,
+            "j2": float,
+            "j3": float,
+            "j4": float,
+            "j5": float,
+            "j6": float,
         }
 
         self.cameras = make_cameras_from_configs(config.cameras)
         self._gj_traj = None
         self._action_log_file: TextIO | None = None
         self._action_log_t0: float | None = None
-
-    # @property
-    # def _motors_ft(self) -> dict[str, type]:
-    #     return {f"{motor}.pos": float for motor in self.bus.motors}
 
     @property
     def _motors_ft(self) -> dict[str, type]:
@@ -91,7 +89,7 @@ class CRPArm(Robot):
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
         # Joints + cameras only. ``gripper.pos`` is intentionally omitted here so
-        # ``observation.state`` stays 6-D like ``crp_record_omy`` (gripper lives in ``action`` only).
+        # ``observation.state`` stays 6-D (gripper lives in ``action`` only when enabled).
         # ``get_observation`` still adds ``gripper.pos`` to the raw dict when ``use_gripper_feature``
         # for deploy hold-pose and logging.
         return {**self._motors_ft, **self._cameras_ft}
@@ -125,7 +123,6 @@ class CRPArm(Robot):
         self.crp_arm_robot.connect(self.config.port)
         self.crp_arm_robot.servo_power_on()
         _, RobotMode = import_crp_robot_py()
-        # self.crp_arm_robot.switch_work_mode(RobotMode.Manual)
         self.crp_arm_robot.switch_work_mode(RobotMode.Auto)
 
         from lerobot.tools import TrajectoryProcessor
@@ -143,16 +140,14 @@ class CRPArm(Robot):
             cam.connect()
 
         self.configure()
-        sr = getattr(self.config, "speed_ratio_on_connect", None)
-        if sr is not None:
-            self.set_speed_ratio(int(sr))
+        if self.config.speed_ratio_on_connect is not None:
+            self.set_speed_ratio(int(self.config.speed_ratio_on_connect))
         logger.info(f"{self} connected.")
 
 
     def disconnect(self):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
-        # self.bus.disconnect(self.config.disable_torque_on_disconnect)  #断连电机
 
         self.crp_arm_robot.servo_power_off()
         self.crp_arm_robot.disconnect()
@@ -192,7 +187,7 @@ class CRPArm(Robot):
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
         images: dict[str, Any] = {}
-        n_retries = int(getattr(self.config, "camera_async_read_retries", 2))
+        n_retries = int(self.config.camera_read_retries)
         for cam_key, cam in self.cameras.items():
             start = time.perf_counter()
             for attempt in range(n_retries + 1):
@@ -262,17 +257,9 @@ class CRPArm(Robot):
         )
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
-        """Command arm joints via ``TrajectoryProcessor`` + ``set_GJs`` (same pattern as ``crp_record_omy``).
+        """Command arm joints via ``TrajectoryProcessor`` + ``set_GJs``.
 
-        The relative action magnitude may be clipped depending on the configuration parameter
-        `max_relative_target`. In this case, the action sent differs from original action.
-        Thus, this function always returns the action actually sent.
-
-        Raises:
-            RobotDeviceNotConnectedError: if robot is not connected.
-
-        Returns:
-            the action sent to the motors, potentially clipped.
+        Returns the joint (and optional gripper) values actually written to the controller.
         """
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
@@ -305,17 +292,28 @@ class CRPArm(Robot):
 
 
     def send_endpose(self, endpose: list[float]):
+        """One-shot ``movel_user`` (not used by OMY GP streaming)."""
         if len(endpose) != 6:
-            print("crp_arm: [ERROR] endpose必须包含6个值")
+            logger.error("%s endpose must contain 6 values", self)
             return
 
         try:
             _ = self.crp_arm_robot.movel_user(endpose)
-        except Exception as e:
-            print("crp_arm: [ERROR] movel_user机械臂运动失败", e)
+        except Exception:
+            logger.exception("%s movel_user failed", self)
 
+    def send_gp_endpose(self, trajectory_processor: Any, vec6: list[float]) -> None:
+        """Send one 6-D endpose as a ``gj_trajectory_group_size``×6 GP matrix on ``gp_register``."""
+        group = int(self.config.gj_trajectory_group_size)
+        mat = trajectory_processor.init_matrix([float(x) for x in vec6], group_size=group)
+        self.send_GPs(int(self.config.gp_register), mat)
 
-
+    def init_gp_registers(self, trajectory_processor: Any, vec6: list[float]) -> None:
+        """Write the same GP matrix to primary + secondary GP registers (EE stream startup)."""
+        group = int(self.config.gj_trajectory_group_size)
+        mat = trajectory_processor.init_matrix([float(x) for x in vec6], group_size=group)
+        self.send_GPs(int(self.config.gp_register), mat)
+        self.send_GPs(int(self.config.gp_register_secondary_init), mat)
 
     def send_GPs(self, start_index: int, GPs: list[float]):
         self.crp_arm_robot.set_GPs(start_index, GPs)

@@ -16,11 +16,12 @@
 Record a LeRobot dataset while teleoperating a CRP arm from an OMY_L100 master using **incremental GP**
 commands from ROS **end-effector xyz** (no joint-angle mapping to CRP).
 
-Control (episode-relative incremental; **OMY EE xyz uses the same frame as CRP**, no kinematics):
-  ``crp_xyz = p0_crp + scaling_factor * ( xyz_now - xyz_ref )`` with fixed
-  roll/pitch/yaw ``-180°, 0°, 0°``.  OMY EE xyz (after ``ros_ee_pose_position_scale``) comes from
-  ``OMYL100.get_ros_end_effector_xyz_rpy_deg()`` — same ``PoseStamped`` subscription as the teleop node
-  (``OMYL100Config.ros_end_effector_pose_topic``; empty uses ``OMY_L100.EE_STATES_TOPIC``).
+Control (episode-relative incremental; **OMY EE xyz → CRP GP**, no kinematics):
+  ``dx,dy,dz = scale * (xyz_now - xyz_ref)`` then
+  ``crp_xyz = (p0_x + dx, p0_y - dy, p0_z - dz)`` with fixed roll/pitch/yaw ``0°, 0°, 0°``
+  (Y/Z flipped to match OMY teleop vs CRP frame). OMY EE xyz (after ``ros_ee_pose_position_scale``)
+  comes from ``OMYL100.get_ros_end_effector_xyz_rpy_deg()`` — same ``PoseStamped`` subscription as the
+  teleop node (``OMYL100Config.ros_end_effector_pose_topic``; empty uses ``OMY_L100.EE_STATES_TOPIC``).
   No separate EE ROS process in this script.  Main process waits without timeout for the first non-``None`` EE
   reading before starting the GP stream.  Arm commands use ``send_GPs`` only.
 
@@ -63,7 +64,6 @@ import math
 import multiprocessing
 import time
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from pprint import pformat
 from typing import Any
 
@@ -77,6 +77,7 @@ from lerobot.common.control_utils import (
 )
 from lerobot.utils.keyboard_input import is_headless
 from lerobot.configs import parser
+from lerobot.configs.dataset import DatasetRecordConfig as SharedDatasetRecordConfig
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets import (
     LeRobotDataset,
@@ -97,27 +98,11 @@ from lerobot.processor import (
 )
 from lerobot.processor.rename_processor import rename_stats
 from lerobot.robots import Robot, RobotConfig, make_robot_from_config
-
-# Side-effect imports: register RobotConfig subclasses with draccus (not re-exported from lerobot.robots).
-import lerobot.robots.bi_so_follower  # noqa: F401
-import lerobot.robots.hope_jr  # noqa: F401
-import lerobot.robots.koch_follower  # noqa: F401
-import lerobot.robots.so_follower  # noqa: F401 — so100_follower / so101_follower
-
+from lerobot.robots.crp_arm import CRPArm  # noqa: F401 — registers crp_arm
+from lerobot.robots.crp_arm.crp_arm import resolve_crp_joint_value
 from lerobot.teleoperators import Teleoperator, TeleoperatorConfig, make_teleoperator_from_config
-
-import lerobot.teleoperators.bi_so_leader  # noqa: F401
-import lerobot.teleoperators.homunculus  # noqa: F401
-import lerobot.teleoperators.koch_leader  # noqa: F401
-import lerobot.teleoperators.so_leader  # noqa: F401
-from lerobot.teleoperators.koch_leader import KochLeader
-from lerobot.teleoperators.OMY_L100 import OMYL100  # noqa: F401 — registers OMY_L100 teleop config
+from lerobot.teleoperators.OMY_L100 import OMYL100  # noqa: F401 — registers OMY_L100
 from lerobot.teleoperators.OMY_L100.OMY_L100 import EE_STATES_TOPIC
-from lerobot.teleoperators.so_leader import SO100Leader, SO101Leader
-from lerobot.teleoperators.keyboard import KeyboardTeleop
-
-# Import CRPArm after ROS teleop imports; native SDK loads lazily on first robot connect.
-from lerobot.robots.crp_arm import CRPArm
 from lerobot.utils.constants import ACTION, SUBTASK
 from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
@@ -191,15 +176,7 @@ def _spawn_omy_ee_gp_action_worker(
                 omy_now = [float(ee_pair[0][i]) for i in range(3)]
                 p0 = [float(shared_p0[i]) for i in range(3)]
                 ref = [float(shared_omy_ref[i]) for i in range(3)]
-                d = [CRP_EE_OMY_DELTA_SCALE * (float(omy_now[i]) - ref[i]) for i in range(3)]
-                gp6 = [
-                    p0[0] + d[0],
-                    p0[1] - d[1],
-                    p0[2] - d[2],
-                    CRP_EE_FIXED_ROLL_DEG,
-                    CRP_EE_FIXED_PITCH_DEG,
-                    CRP_EE_FIXED_YAW_DEG,
-                ]
+                gp6 = _omy_ee_delta_to_gp6(p0, ref, omy_now)
                 with gp_cmd_lock:
                     # Avoid ``latest_gp6[:] = gp6`` on ``Manager().list`` — slice assign can fail to sync
                     # reliably across processes; fork GP sender would then repeat the initial pose forever.
@@ -248,22 +225,31 @@ OMY_GRIPPER_RH_R1_CLIP_LO = -15.0
 OMY_GRIPPER_RH_R1_CLIP_HI = 15.0
 CRP_GRIPPER_GOT0_MAX = 1000
 
-# ``init_matrix(..., group_size=5)`` is used at startup; the fork sender must match that shape.
-# Default ``TrajectoryProcessor`` has ``max_points=1``, so ``read_points()`` returns only **one** 6-vector row,
-# which many CRP ``set_GPs`` paths ignore — arm appears frozen. Always send 5 duplicate rows of the latest pose.
-CRP_GP_GROUP_SIZE = 5
+# Recording default when ``--robot.speed_ratio_on_connect`` is unset.
+CRP_RECORD_DEFAULT_SPEED_RATIO = 80
 
 
-def _crp_send_gp_endpose6(robot: CRPArm, trajectory_processor: TrajectoryProcessor, vec6: list[float]) -> None:
-    """Send latest 6-D endpose as a ``CRP_GP_GROUP_SIZE``×6 GP matrix (same layout as startup ``init_matrix``)."""
-    mat = trajectory_processor.init_matrix([float(x) for x in vec6], group_size=CRP_GP_GROUP_SIZE)
-    robot.send_GPs(10, mat)
+def _omy_ee_delta_to_gp6(
+    p0: tuple[float, float, float] | list[float],
+    ref: list[float],
+    omy_now: list[float],
+) -> list[float]:
+    """Map OMY EE xyz delta onto CRP GP xyz with fixed RPY; Y/Z use minus (teleop frame flip)."""
+    d = [CRP_EE_OMY_DELTA_SCALE * (float(omy_now[i]) - float(ref[i])) for i in range(3)]
+    return [
+        float(p0[0]) + d[0],
+        float(p0[1]) - d[1],
+        float(p0[2]) - d[2],
+        CRP_EE_FIXED_ROLL_DEG,
+        CRP_EE_FIXED_PITCH_DEG,
+        CRP_EE_FIXED_YAW_DEG,
+    ]
 
 
 def _omy_rh_r1_to_got0(raw: float) -> int:
-    """Clamp OMY gripper joint value to [-15, 15], map linearly to GOT0 in [0, 1000]."""
-    raw = raw * 180 / 3.14
-    c = max(OMY_GRIPPER_RH_R1_CLIP_LO, min(OMY_GRIPPER_RH_R1_CLIP_HI, float(raw)))
+    """Clamp OMY gripper joint (rad) to deg-ish range [-15, 15], map linearly to GOT0 in [0, 1000]."""
+    raw = math.degrees(float(raw))
+    c = max(OMY_GRIPPER_RH_R1_CLIP_LO, min(OMY_GRIPPER_RH_R1_CLIP_HI, raw))
     span = OMY_GRIPPER_RH_R1_CLIP_HI - OMY_GRIPPER_RH_R1_CLIP_LO
     v = float(CRP_GRIPPER_GOT0_MAX) * (c - OMY_GRIPPER_RH_R1_CLIP_LO) / span
     return int(max(0, min(CRP_GRIPPER_GOT0_MAX, round(v))))
@@ -281,18 +267,6 @@ def _ee_action_to_crp_endpose_list(action: dict[str, float]) -> list[float]:
     ]
 
 
-def _resolve_crp_read_joints_value(read_joints: dict[str, Any], motor: str) -> float:
-    """Look up one joint angle from CrpRobotPy ``read_joints()`` (keys vary by SDK)."""
-    candidates: list[str] = [motor, motor.upper(), motor.lower()]
-    if motor.startswith("j") and len(motor) >= 2 and motor[1:].isdigit():
-        n = motor[1:]
-        candidates.extend((f"joint{n}", f"Joint{n}"))
-    for k in candidates:
-        if k in read_joints:
-            return float(read_joints[k])
-    return 0.0
-
-
 def _action_values_for_dataset_from_crp_joints(
     dataset: LeRobotDataset, read_joints: dict[str, Any]
 ) -> dict[str, float]:
@@ -300,7 +274,7 @@ def _action_values_for_dataset_from_crp_joints(
     spec = dataset.features.get("action") or {}
     names: list[str] = list(spec.get("names") or [])
     if not names:
-        return {f"j{i}.pos": _resolve_crp_read_joints_value(read_joints, f"j{i}") for i in range(1, 7)}
+        return {f"j{i}.pos": resolve_crp_joint_value(read_joints, f"j{i}") for i in range(1, 7)}
 
     out: dict[str, float] = {}
     for name in names:
@@ -309,33 +283,22 @@ def _action_values_for_dataset_from_crp_joints(
             continue
         if name.endswith(".pos"):
             motor = name.removesuffix(".pos")
-            out[name] = _resolve_crp_read_joints_value(read_joints, motor)
+            out[name] = resolve_crp_joint_value(read_joints, motor)
         else:
             out[name] = float(read_joints.get(name, 0.0))
     return out
 
 
 @dataclass
-class DatasetRecordConfig:
-    repo_id: str
-    single_task: str
+class DatasetRecordConfig(SharedDatasetRecordConfig):
+    """Shared dataset fields + CRP subtask / local defaults (``push_to_hub`` stays off unless set)."""
+
     subtask_list: list[str] | None = None
-    root: str | Path | None = None
-    fps: int = 30
-    episode_time_s: int | float = 60
-    reset_time_s: int | float = 60
-    num_episodes: int = 50
-    video: bool = True
-    push_to_hub: bool = False
-    private: bool = False
-    tags: list[str] | None = None
-    num_image_writer_processes: int = 0
-    num_image_writer_threads_per_camera: int = 4
-    video_encoding_batch_size: int = 1
     rename_map: dict[str, str] = field(default_factory=dict)
+    push_to_hub: bool = False
 
     def __post_init__(self):
-        if self.single_task is None:
+        if not self.single_task:
             raise ValueError("You need to provide a task as argument in `single_task`.")
 
 
@@ -457,33 +420,15 @@ def record_loop(
     display_data: bool = False,
     trajectory_processor: TrajectoryProcessor | None = None,
 ):
+    if not isinstance(robot, CRPArm):
+        raise TypeError("crp_record_omy_ee_inc requires robot.type=crp_arm (CRPArm).")
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
 
-    teleop_arm = teleop_keyboard = None
     if isinstance(teleop, list):
-        teleop_keyboard = next((t for t in teleop if isinstance(t, KeyboardTeleop)), None)
-        teleop_arm = next(
-            (
-                t
-                for t in teleop
-                if isinstance(
-                    t,
-                    (
-                        SO100Leader,
-                        SO101Leader,
-                        KochLeader,
-                        OMYL100,
-                    ),
-                )
-            ),
-            None,
+        raise ValueError(
+            "crp_record_omy_ee_inc does not support multi-teleop lists; use a single OMY_L100 (or other) teleop."
         )
-
-        if not (teleop_arm and teleop_keyboard and len(teleop) == 2 and robot.name == "lekiwi_client"):
-            raise ValueError(
-                "For multi-teleop, the list must contain exactly one KeyboardTeleop and one arm teleoperator. Currently only supported for LeKiwi robot."
-            )
 
     if policy is not None and preprocessor is not None and postprocessor is not None:
         policy.reset()
@@ -608,9 +553,7 @@ def record_loop(
             shared_omy_ref = mp_manager.list([omy_ref_xyz[0], omy_ref_xyz[1], omy_ref_xyz[2]])
             gp_cmd_lock = mp_manager.Lock()
             latest_gp6 = mp_manager.list(list(init_pose))
-            init_matrix = trajectory_processor.init_matrix(init_pose, group_size=CRP_GP_GROUP_SIZE)
-            robot.send_GPs(10, init_matrix)
-            robot.send_GPs(20, init_matrix)
+            robot.init_gp_registers(trajectory_processor, init_pose)
             _grip_name = str(getattr(teleop.config, "ros_gripper_joint_name", "") or "")
             if _grip_name:
                 latest_got0_holder = mp_manager.list([0])
@@ -631,7 +574,7 @@ def record_loop(
                 while not gp_sender_stop.is_set():
                     with gp_cmd_lock:
                         vec = list(latest_gp6)
-                    _crp_send_gp_endpose6(robot, trajectory_processor, vec)
+                    robot.send_gp_endpose(trajectory_processor, vec)
                     if gripper_got_lock is not None and latest_got0_holder is not None:
                         with gripper_got_lock:
                             got_sent = int(latest_got0_holder[0])
@@ -670,9 +613,7 @@ def record_loop(
             )
             omy_action_update_process.start()
         else:
-            init_matrix = trajectory_processor.init_matrix(robot.get_current_endpose(), group_size=CRP_GP_GROUP_SIZE)
-            robot.send_GPs(10, init_matrix)
-            robot.send_GPs(20, init_matrix)
+            robot.init_gp_registers(trajectory_processor, list(robot.get_current_endpose()))
 
     try:
         while timestamp < control_time_s:
@@ -719,14 +660,6 @@ def record_loop(
                 else:
                     act = teleop.get_action()
                     act_processed_teleop = teleop_action_processor((act, obs))
-
-            elif policy is None and isinstance(teleop, list):
-                arm_action = teleop_arm.get_action()
-                arm_action = {f"arm_{k}": v for k, v in arm_action.items()}
-                keyboard_action = teleop_keyboard.get_action()
-                base_action = robot._from_keyboard_to_base_action(keyboard_action)
-                act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
-                act_processed_teleop = teleop_action_processor((act, obs))
             else:
                 logging.info(
                     "No policy or teleoperator provided, skipping action generation."
@@ -738,22 +671,19 @@ def record_loop(
             if policy is not None and act_processed_policy is not None:
                 action_values = act_processed_policy
                 robot_action_to_send = robot_action_processor((act_processed_policy, obs))
-                if trajectory_processor is not None:
-                    if isinstance(robot, CRPArm):
-                        _crp_send_gp_endpose6(robot, trajectory_processor, list(robot_action_to_send))
-                    else:
-                        trajectory_processor.write_point(robot_action_to_send)
-                        _pts = trajectory_processor.read_points()
-                        _ = robot.send_GPs(10, _pts)
+                if isinstance(robot_action_to_send, dict):
+                    endpose_cmd = _ee_action_to_crp_endpose_list(robot_action_to_send)
                 else:
-                    _ = robot.send_endpose(robot_action_to_send)
+                    endpose_cmd = [float(x) for x in robot_action_to_send]
+                if trajectory_processor is not None:
+                    robot.send_gp_endpose(trajectory_processor, endpose_cmd)
+                else:
+                    robot.send_endpose(endpose_cmd)
             else:
                 action_values = act_processed_teleop
                 robot_action_to_send_tamp = robot_action_processor((act_processed_teleop, obs))
 
                 if isinstance(teleop, OMYL100):
-                    if not isinstance(robot, CRPArm):
-                        raise TypeError("OMY EE incremental teleop requires robot.type=crp_arm (CRPArm.send_GPs).")
                     if trajectory_processor is None:
                         raise RuntimeError("trajectory_processor is required for OMY EE incremental streaming (send_GPs).")
                     if gp_sender_process is None:
@@ -764,22 +694,8 @@ def record_loop(
                         if _ee_fb is not None:
                             omy_now = [float(_ee_fb[0][i]) for i in range(3)]
                         if omy_now is not None:
-                            d = [
-                                CRP_EE_OMY_DELTA_SCALE * (float(omy_now[i]) - float(omy_ref_xyz[i]))
-                                for i in range(3)
-                            ]
-                            px = p0_crp[0] + d[0]
-                            py = p0_crp[1] + d[1]
-                            pz = p0_crp[2] + d[2]
-                            endpose_cmd = [
-                                px,
-                                py,
-                                pz,
-                                CRP_EE_FIXED_ROLL_DEG,
-                                CRP_EE_FIXED_PITCH_DEG,
-                                CRP_EE_FIXED_YAW_DEG,
-                            ]
-                            _crp_send_gp_endpose6(robot, trajectory_processor, endpose_cmd)
+                            endpose_cmd = _omy_ee_delta_to_gp6(p0_crp, omy_ref_xyz, omy_now)
+                            robot.send_gp_endpose(trajectory_processor, endpose_cmd)
                         if getattr(teleop.config, "ros_gripper_joint_name", ""):
                             _got_fb = _omy_rh_r1_to_got0(float(robot_action_to_send_tamp.get("gripper.pos", 0.0)))
                             if _got_fb != last_got0_sent[0]:
@@ -788,32 +704,21 @@ def record_loop(
                 else:
                     robot_action_to_send = _ee_action_to_crp_endpose_list(robot_action_to_send_tamp)
                     if trajectory_processor is not None:
-                        if isinstance(robot, CRPArm):
-                            _crp_send_gp_endpose6(robot, trajectory_processor, robot_action_to_send)
-                        else:
-                            trajectory_processor.write_point(robot_action_to_send)
-                            _pts = trajectory_processor.read_points()
-                            _ = robot.send_GPs(10, _pts)
+                        robot.send_gp_endpose(trajectory_processor, robot_action_to_send)
                     else:
-                        _ = robot.send_endpose(robot_action_to_send)
+                        robot.send_endpose(robot_action_to_send)
 
             if dataset is not None:
                 # Same joint snapshot as in this ``get_observation()`` call (avoids a second
                 # ``read_joints()`` round-trip per frame on CRP).
-                if isinstance(robot, CRPArm):
-                    joint_snapshot = {
-                        k.removesuffix(".pos"): float(v)
-                        for k, v in obs.items()
-                        if k.endswith(".pos") and isinstance(v, (int, float))
-                    }
-                    crp_arm_joint_values = _action_values_for_dataset_from_crp_joints(
-                        dataset, joint_snapshot
-                    )
-                else:
-                    crp_arm_joint = robot.crp_arm_robot.read_joints()
-                    crp_arm_joint_values = _action_values_for_dataset_from_crp_joints(
-                        dataset, crp_arm_joint
-                    )
+                joint_snapshot = {
+                    k.removesuffix(".pos"): float(v)
+                    for k, v in obs.items()
+                    if k.endswith(".pos") and isinstance(v, (int, float))
+                }
+                crp_arm_joint_values = _action_values_for_dataset_from_crp_joints(
+                    dataset, joint_snapshot
+                )
                 action_names_ds = list((dataset.features.get("action") or {}).get("names") or [])
                 if (
                     "gripper.pos" in action_names_ds
@@ -865,6 +770,8 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
         init_rerun(session_name="recording")
 
     robot = make_robot_from_config(cfg.robot)
+    if not isinstance(robot, CRPArm):
+        raise TypeError("crp_record_omy_ee_inc requires --robot.type=crp_arm")
     teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
     if isinstance(teleop, OMYL100):
         logging.info(
@@ -910,6 +817,11 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             cfg.dataset.repo_id,
             root=cfg.dataset.root,
             batch_encoding_size=cfg.dataset.video_encoding_batch_size,
+            rgb_encoder=cfg.dataset.rgb_encoder,
+            depth_encoder=cfg.dataset.depth_encoder,
+            encoder_threads=cfg.dataset.encoder_threads,
+            streaming_encoding=cfg.dataset.streaming_encoding,
+            encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
         )
 
         if hasattr(robot, "cameras") and len(robot.cameras) > 0:
@@ -930,6 +842,11 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             image_writer_processes=cfg.dataset.num_image_writer_processes,
             image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
             batch_encoding_size=cfg.dataset.video_encoding_batch_size,
+            rgb_encoder=cfg.dataset.rgb_encoder,
+            depth_encoder=cfg.dataset.depth_encoder,
+            encoder_threads=cfg.dataset.encoder_threads,
+            streaming_encoding=cfg.dataset.streaming_encoding,
+            encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
         )
         if cfg.dataset.subtask_list:
             from lerobot.policies.pi05.subtask_config_utils import write_subtask_vocab_to_dataset
@@ -957,9 +874,9 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
     listener, events, subtask_state = init_crp_record_keyboard_listener(cfg.dataset.subtask_list)
     record_subtask = bool(cfg.dataset.subtask_list)
 
-    print("当前速度比：", robot.get_speed_ratio())
-    robot.set_speed_ratio(80)
-    print("当前速度比：", robot.get_speed_ratio())
+    # connect() already applied speed_ratio_on_connect when set; else recording default.
+    if robot.config.speed_ratio_on_connect is None:
+        robot.set_speed_ratio(CRP_RECORD_DEFAULT_SPEED_RATIO)
 
     trajectory_processor = TrajectoryProcessor()
 
