@@ -1017,8 +1017,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         joint_dtype = self._joint_attention_dtype()
-        # Clone so dual SS+CE forwards do not alias into each other's dtype casts.
-        suffix_embs = suffix_embs.to(dtype=joint_dtype)
+        # Clone so callers that reuse suffix_embs (e.g. debugging) cannot alias dtype casts.
+        suffix_embs = suffix_embs.to(dtype=joint_dtype).clone()
         if prefix_embs.dtype != joint_dtype:
             prefix_embs = prefix_embs.to(dtype=joint_dtype)
 
@@ -1044,6 +1044,31 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
         return prefix_out, suffix_out[:, -self.config.chunk_size :]
+
+    def _forward_prefix_for_subtask_ce(
+        self,
+        images,
+        img_masks,
+        tokens: Tensor,
+        masks: Tensor,
+        token_ar_mask: Tensor | None,
+    ) -> Tensor:
+        """VLM-only forward for subtask CE (no action expert / joint attention).
+
+        Used when scheduled sampling needs teacher-forced CE on GT tokens while the
+        action expert is conditioned on a different (predicted) language prefix.
+        Avoids a second full joint forward that nested poorly with gradient checkpointing.
+        """
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, tokens, masks, lang_att_masks=token_ar_mask
+        )
+        # Do not wrap with ``_apply_checkpoint``: the language tower already uses HF
+        # gradient checkpointing when enabled, and an outer non-reentrant checkpoint
+        # around the same module is fragile. Prefix-only + one joint is the SS path.
+        prefix_out, _ = self._forward_prefix_lm(
+            prefix_embs, prefix_pad_masks, prefix_att_masks, use_cache=False
+        )
+        return prefix_out
 
     def forward(
         self,
@@ -1083,18 +1108,14 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             )
 
         need_subtask_loss = token_loss_mask is not None
-        # When SS fires, keep teacher-forcing CE on GT tokens and condition actions on predictions.
+        # When SS fires: CE on GT via VLM-only; action via a single joint on predictions.
         if ss_applied and need_subtask_loss:
-            prefix_out, _ = self._forward_joint_prefix_suffix(
+            prefix_out = self._forward_prefix_for_subtask_ce(
                 images,
                 img_masks,
                 tokens,
                 masks,
                 token_ar_mask,
-                suffix_embs,
-                suffix_pad_masks,
-                suffix_att_masks,
-                adarms_cond,
             )
             subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
             _, suffix_out = self._forward_joint_prefix_suffix(
