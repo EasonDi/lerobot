@@ -104,6 +104,10 @@ class PI05Config(PreTrainedConfig):
     balance_subtask_sampling: bool = False
     # Inverse-frequency episode sampling across ``task_index`` values.
     balance_task_sampling: bool = False
+    # Near phase boundaries, supervise ``{curr} | Next: {next}`` without rewriting on-disk labels.
+    # Outside the band, text stays ``{curr}``. Last-phase next is the episode's first phase (cyclic).
+    subtask_predict_next_at_boundary: bool = False
+    subtask_boundary_frames: int = 8
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -179,6 +183,15 @@ class PI05Config(PreTrainedConfig):
             )
         if self.enable_knowledge_insulation is None:
             self.enable_knowledge_insulation = self.enable_subtask_loss
+        if self.subtask_predict_next_at_boundary and not self.enable_subtask_loss:
+            raise ValueError(
+                "subtask_predict_next_at_boundary=True requires enable_subtask_loss=True "
+                "(boundary next text is supervised by the subtask CE loss)."
+            )
+        if self.subtask_predict_next_at_boundary and self.subtask_boundary_frames < 1:
+            raise ValueError(
+                f"subtask_boundary_frames must be >= 1, got {self.subtask_boundary_frames}"
+            )
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
@@ -207,10 +220,14 @@ class PI05Config(PreTrainedConfig):
     def get_optimizer_preset(self) -> AdamWConfig:
         from lerobot.optim import PI05AdamWConfig
 
-        if self.enable_subtask_loss and self.optimizer_lr_language is not None:
+        # Subtask+KI: grouped AdamW (foreach=False) so VLM moments can be pre-inited safely.
+        if self.enable_subtask_loss:
+            language_lr = (
+                self.optimizer_lr_language if self.optimizer_lr_language is not None else self.optimizer_lr
+            )
             return PI05AdamWConfig(
                 lr=self.optimizer_lr,
-                language_lr=self.optimizer_lr_language,
+                language_lr=language_lr,
                 betas=self.optimizer_betas,
                 eps=self.optimizer_eps,
                 weight_decay=self.optimizer_weight_decay,

@@ -20,6 +20,7 @@ from .optimizers import (
     SGDConfig as SGDConfig,
     PI05AdamWConfig as PI05AdamWConfig,
     XVLAAdamWConfig as XVLAAdamWConfig,
+    eager_init_adamw_state,
     load_optimizer_state,
     load_optimizer_state_dict,
     save_optimizer_state,
@@ -52,6 +53,7 @@ __all__ = [
     "LRSchedulerConfig",
     "VQBeTSchedulerConfig",
     # State management
+    "eager_init_adamw_state",
     "load_optimizer_state",
     "load_optimizer_state_dict",
     "load_scheduler_state",

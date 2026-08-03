@@ -58,6 +58,7 @@ from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.subtask_config_utils import (
+    maybe_apply_boundary_next_subtask,
     should_rebuild_pi05_processors_from_config,
     validate_pi05_subtask_dataset,
 )
@@ -141,13 +142,27 @@ def update_policy(
                 output_dict = {}
             for key, value in weight_stats.items():
                 output_dict[f"sample_weight_{key}"] = value
+            accelerator.backward(loss)
         else:
-            loss, output_dict = policy.forward(batch)
-
-        # TODO(rcadene): policy.unnormalize_outputs(out_dict)
-
-    # Use accelerator's backward method
-    accelerator.backward(loss)
+            # PI05: ``iter_backward_losses`` yields CE then action under SS (lower peak VRAM).
+            unwrapped = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+            if has_method(unwrapped, "iter_backward_losses"):
+                output_dict, loss = {}, None
+                for term, meta in unwrapped.iter_backward_losses(batch):
+                    accelerator.backward(term)
+                    if not meta:
+                        continue
+                    if meta.pop("partial", False):
+                        output_dict.update(meta)
+                    else:
+                        output_dict, loss = meta, term
+                if loss is None:
+                    raise RuntimeError("iter_backward_losses produced no final loss term")
+                output_dict.setdefault("loss", loss.item())
+            else:
+                # TODO(rcadene): policy.unnormalize_outputs(out_dict)
+                loss, output_dict = policy.forward(batch)
+                accelerator.backward(loss)
 
     # Clip gradients if specified
     if grad_clip_norm > 0:
@@ -159,9 +174,14 @@ def update_policy(
 
     # Optimizer step
     with lock if lock is not None else nullcontext():
+        if torch.cuda.is_available() and has_method(
+            accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "iter_backward_losses"
+        ):
+            # Reduce fragmentation before Adam allocates any remaining moment buffers.
+            torch.cuda.empty_cache()
         optimizer.step()
 
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none=True)
 
     # Step through pytorch scheduler at every batch instead of epoch
     if lr_scheduler is not None:
@@ -171,7 +191,10 @@ def update_policy(
     if has_method(accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "update"):
         accelerator.unwrap_model(policy, keep_fp32_wrapper=True).update()
 
-    train_metrics.loss = loss.item()
+    if output_dict is not None and "loss" in output_dict:
+        train_metrics.loss = float(output_dict["loss"])
+    else:
+        train_metrics.loss = loss.item()
     train_metrics.grad_norm = grad_norm.item()
     train_metrics.lr = optimizer.param_groups[0]["lr"]
     train_metrics.update_s = time.perf_counter() - start_time
@@ -319,6 +342,13 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
 
     # Wait for all processes to finish model creation before continuing
     accelerator.wait_for_everyone()
+
+    # After vocab defaults are applied on the policy config, optionally rewrite in-memory
+    # subtask strings near phase boundaries (``curr | Next: next``, last phase cycles to first).
+    if isinstance(cfg.policy, PI05Config):
+        dataset = maybe_apply_boundary_next_subtask(dataset, cfg.policy)
+        if eval_dataset is not None:
+            eval_dataset = maybe_apply_boundary_next_subtask(eval_dataset, cfg.policy)
 
     active_cfg = cfg.trainable_config
     processor_pretrained_path = active_cfg.pretrained_path
@@ -611,6 +641,27 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 batch[cam_key] = batch[cam_key].to(dtype=torch.float32) / 255.0
         batch = preprocessor(batch)
         train_tracker.dataloading_s = time.perf_counter() - start_time
+
+        # Before CE warmup ends: allocate VLM Adam moments while activations are freed.
+        # KI leaves those params grad-less until subtask CE turns on (lazy Adam → OOM cliff).
+        unwrapped_policy = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+        if (
+            getattr(getattr(unwrapped_policy, "config", None), "enable_subtask_loss", False)
+            and not getattr(unwrapped_policy, "_adam_state_preinited", False)
+            and getattr(unwrapped_policy, "_train_step", 0) + 1
+            >= getattr(unwrapped_policy.config, "subtask_loss_warmup_steps", 0)
+        ):
+            from lerobot.optim.optimizers import eager_init_adamw_state
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            n_init = eager_init_adamw_state(optimizer)
+            unwrapped_policy._adam_state_preinited = True
+            if is_main_process:
+                logging.info(
+                    "Pre-initialized AdamW state for %s parameter tensors before subtask CE",
+                    n_init,
+                )
 
         train_tracker, output_dict = update_policy(
             train_tracker,

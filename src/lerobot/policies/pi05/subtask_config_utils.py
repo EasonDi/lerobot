@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import torch
 from lerobot.configs import PreTrainedConfig
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.sampler import (
@@ -37,6 +39,178 @@ if TYPE_CHECKING:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 logger = logging.getLogger(__name__)
+
+# Supervised / generated text near phase boundaries: ``{curr} | Next: {next}``.
+SUBTASK_NEXT_SEPARATOR = " | Next: "
+
+
+def format_subtask_with_next(current: str, next_subtask: str, *, separator: str = SUBTASK_NEXT_SEPARATOR) -> str:
+    """Format current + next subtask for the ``Action:`` language span."""
+    return f"{current.strip()}{separator}{next_subtask.strip()}"
+
+
+def split_current_and_next_subtask(
+    text: str, *, separator: str = SUBTASK_NEXT_SEPARATOR
+) -> tuple[str, str | None]:
+    """Split ``curr`` / optional ``next`` from a (possibly boundary) subtask string."""
+    text = text.strip()
+    if separator in text:
+        current, nxt = text.split(separator, 1)
+        return current.strip(), nxt.strip() or None
+    return text, None
+
+
+def build_boundary_next_subtask_texts(
+    hf_dataset,
+    *,
+    subtask_key: str = "subtask",
+    boundary_frames: int = 8,
+    separator: str = SUBTASK_NEXT_SEPARATOR,
+) -> tuple[dict[int, str], list[str]]:
+    """Derive per-frame subtask strings with optional ``Next`` near phase boundaries.
+
+    Does not modify the underlying dataset. For each episode:
+
+    - If a later different phase exists and distance-to-change ``<= boundary_frames``,
+      use ``{curr} | Next: {next_phase}``.
+    - If this is the last phase and distance-to-episode-end ``<= boundary_frames``,
+      use ``{curr} | Next: {first_phase}`` (cyclic tasks / env reset loops).
+    - Otherwise keep ``{curr}`` only.
+
+    Returns:
+        ``(texts_by_global_index, boundary_candidate_strings)``
+    """
+    if boundary_frames < 1:
+        raise ValueError(f"boundary_frames must be >= 1, got {boundary_frames}")
+    if subtask_key not in hf_dataset.column_names:
+        raise ValueError(f"Dataset is missing subtask column {subtask_key!r}")
+
+    episodes: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    for row_i in range(len(hf_dataset)):
+        row = hf_dataset[int(row_i)]
+        ep = int(row["episode_index"])
+        gidx = int(row["index"])
+        frame_idx = int(row["frame_index"]) if "frame_index" in row else int(row_i)
+        sub = str(row[subtask_key]).strip()
+        episodes[ep].append((frame_idx, gidx, sub))
+
+    texts_by_index: dict[int, str] = {}
+    boundary_candidates: set[str] = set()
+
+    for rows in episodes.values():
+        rows.sort(key=lambda item: item[0])
+        subs = [sub for _, _, sub in rows]
+        if not subs:
+            continue
+        first_phase = subs[0]
+        num_frames = len(rows)
+        for t, (_, gidx, curr) in enumerate(rows):
+            next_change: int | None = None
+            for t2 in range(t + 1, num_frames):
+                if subs[t2] != curr:
+                    next_change = t2
+                    break
+            if next_change is not None:
+                dist = next_change - t
+                next_label = subs[next_change]
+            else:
+                dist = (num_frames - 1) - t
+                next_label = first_phase
+
+            if dist <= boundary_frames and next_label != curr:
+                text = format_subtask_with_next(curr, next_label, separator=separator)
+                texts_by_index[gidx] = text
+                boundary_candidates.add(text)
+            else:
+                texts_by_index[gidx] = curr
+
+    return texts_by_index, sorted(boundary_candidates)
+
+
+class BoundaryNextSubtaskDataset:
+    """Dataset wrapper that overrides ``subtask`` text in memory from a precomputed map."""
+
+    def __init__(
+        self,
+        dataset: Any,
+        texts_by_index: dict[int, str],
+        *,
+        subtask_key: str = "subtask",
+    ):
+        self._dataset = dataset
+        self._texts_by_index = texts_by_index
+        self._subtask_key = subtask_key
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    def __getitem__(self, index: int):
+        item = self._dataset[index]
+        if self._subtask_key not in item:
+            return item
+        frame_index = item.get("index")
+        if frame_index is None:
+            return item
+        if isinstance(frame_index, torch.Tensor):
+            frame_index = int(frame_index.item())
+        else:
+            frame_index = int(frame_index)
+        text = self._texts_by_index.get(frame_index)
+        if text is None:
+            return item
+        item = dict(item)
+        item[self._subtask_key] = text
+        return item
+
+    def __getattr__(self, name: str):
+        return getattr(self._dataset, name)
+
+
+def maybe_apply_boundary_next_subtask(dataset: Any, cfg: PI05Config) -> Any:
+    """Wrap ``dataset`` so boundary frames use ``curr | Next: next`` without writing labels."""
+    if not cfg.subtask_predict_next_at_boundary:
+        return dataset
+    if not cfg.enable_subtask_loss:
+        raise ValueError("subtask_predict_next_at_boundary requires enable_subtask_loss=True")
+
+    reader = dataset._ensure_reader()
+    if reader.hf_dataset is None:
+        reader.load_and_activate()
+    hf_dataset = reader.hf_dataset
+    if hf_dataset is None:
+        raise RuntimeError("Cannot build boundary next-subtask map without a loaded hf_dataset.")
+
+    texts_by_index, boundary_candidates = build_boundary_next_subtask_texts(
+        hf_dataset,
+        subtask_key=cfg.subtask_key,
+        boundary_frames=cfg.subtask_boundary_frames,
+    )
+    if cfg.max_subtask_tokens < 48:
+        logger.warning(
+            "PI05 boundary next-subtask is enabled but max_subtask_tokens=%d; "
+            "consider --policy.max_subtask_tokens=64 to avoid truncating longer Action: spans.",
+            cfg.max_subtask_tokens,
+        )
+
+    if boundary_candidates:
+        existing = list(cfg.subtask_candidates or [])
+        merged = list(dict.fromkeys([*existing, *boundary_candidates]))
+        cfg.subtask_candidates = merged
+        logger.info(
+            "PI05: boundary next-subtask enabled (band=%d frames); "
+            "added %d combined candidates (total candidates=%d)",
+            cfg.subtask_boundary_frames,
+            len(boundary_candidates),
+            len(merged),
+        )
+    else:
+        logger.warning(
+            "PI05: subtask_predict_next_at_boundary=True but no boundary Next texts were produced "
+            "(check subtask labels / boundary_frames=%d).",
+            cfg.subtask_boundary_frames,
+        )
+
+    return BoundaryNextSubtaskDataset(dataset, texts_by_index, subtask_key=cfg.subtask_key)
 
 
 def write_subtask_vocab_to_dataset(dataset_root: str | Path, subtask_vocab: list[str]) -> None:

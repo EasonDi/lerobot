@@ -42,6 +42,31 @@ OptimizerParams = (
 )
 
 
+def eager_init_adamw_state(optimizer: torch.optim.Optimizer) -> int:
+    """Pre-create AdamW moment buffers for params that have not been stepped yet.
+
+    Under PI05 knowledge insulation, VLM params get no grads until subtask CE turns on;
+    Adam then lazily allocates ``exp_avg`` / ``exp_avg_sq`` and can OOM mid-``step()``.
+    Call this when activations are freed (e.g. just before CE warmup ends).
+    """
+    while hasattr(optimizer, "optimizer"):
+        optimizer = optimizer.optimizer
+
+    n = 0
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            if not p.requires_grad:
+                continue
+            state = optimizer.state[p]
+            if state:
+                continue
+            state["step"] = torch.tensor(0.0)
+            state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+            state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+            n += 1
+    return n
+
+
 @dataclass
 class OptimizerConfig(draccus.ChoiceRegistry, abc.ABC):
     lr: float
@@ -268,10 +293,12 @@ class PI05AdamWConfig(OptimizerConfig):
         ]
         param_groups = [g for g in param_groups if len(g["params"]) > 0]
 
+        # foreach multi-tensor temps spike VRAM / fragment near the CE-on cliff.
         return torch.optim.AdamW(
             param_groups,
             betas=self.betas,
             eps=self.eps,
+            foreach=False,
         )
 
 

@@ -695,18 +695,20 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
+        self._last_ss_applied = False
         self._paligemma_tokenizer = None
         if config.enable_subtask_loss or config.hierarchical_inference:
             from transformers import AutoTokenizer
 
             self._paligemma_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
 
-        # Compile model if requested
+        # Compile model if requested. Skip training ``forward`` under subtask/SS — AR sampling
+        # uses ``.item()`` and graph-breaks, which spikes VRAM via recompiles.
         if config.compile_model:
             torch.set_float32_matmul_precision("high")
             self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
-            # Also compile the main forward pass used during training
-            self.forward = torch.compile(self.forward, mode=config.compile_mode)
+            if not config.enable_subtask_loss:
+                self.forward = torch.compile(self.forward, mode=config.compile_mode)
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
@@ -965,6 +967,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         masked = per_token * mask.float()
         return masked.sum(dim=1) / mask.sum(dim=1).clamp(min=1)
 
+    @torch.compiler.disable
     def _maybe_apply_scheduled_sampling(
         self,
         images,
@@ -1010,10 +1013,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         suffix_pad_masks: Tensor,
         suffix_att_masks: Tensor,
         adarms_cond: Tensor,
+        cached_images: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Run one joint PaliGemma + expert forward; return ``(prefix_out, action_chunk_out)``."""
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, tokens, masks, lang_att_masks=token_ar_mask
+            images,
+            img_masks,
+            tokens,
+            masks,
+            lang_att_masks=token_ar_mask,
+            cached_images=cached_images,
         )
 
         joint_dtype = self._joint_attention_dtype()
@@ -1052,6 +1061,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         tokens: Tensor,
         masks: Tensor,
         token_ar_mask: Tensor | None,
+        cached_images: tuple[Tensor, Tensor] | None = None,
     ) -> Tensor:
         """VLM-only forward for subtask CE (no action expert / joint attention).
 
@@ -1060,11 +1070,15 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         Avoids a second full joint forward that nested poorly with gradient checkpointing.
         """
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, tokens, masks, lang_att_masks=token_ar_mask
+            images,
+            img_masks,
+            tokens,
+            masks,
+            lang_att_masks=token_ar_mask,
+            cached_images=cached_images,
         )
-        # Do not wrap with ``_apply_checkpoint``: the language tower already uses HF
-        # gradient checkpointing when enabled, and an outer non-reentrant checkpoint
-        # around the same module is fragile. Prefix-only + one joint is the SS path.
+        # Prefer sequential CE→action backward (see ``iter_backward_losses``) over nesting
+        # another non-reentrant checkpoint around the HF language tower.
         prefix_out, _ = self._forward_prefix_lm(
             prefix_embs, prefix_pad_masks, prefix_att_masks, use_cache=False
         )
@@ -1084,18 +1098,21 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         *,
         scheduled_sampling_prob: float = 0.0,
         compute_action_loss: bool = True,
+        compute_subtask_ce: bool = True,
     ) -> tuple[Tensor, Tensor | None]:
-        """Do a full training forward pass and compute action (+ optional subtask) loss."""
+        """Do a full training forward pass and compute action (+ optional subtask) loss.
+
+        When SS fires, this method only computes the action loss. Use
+        ``PI05Policy.iter_backward_losses`` for CE then action (sequential backward).
+        """
+        self._last_ss_applied = False
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
 
-        action_tokens = tokens
-        action_masks = masks
-        action_ar_mask = token_ar_mask
-        ss_applied = False
+        action_tokens, action_masks, action_ar_mask, ss_applied = tokens, masks, token_ar_mask, False
         if compute_action_loss:
             action_tokens, action_masks, action_ar_mask, ss_applied = self._maybe_apply_scheduled_sampling(
                 images,
@@ -1106,18 +1123,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 token_loss_mask,
                 scheduled_sampling_prob,
             )
+        self._last_ss_applied = ss_applied
 
-        need_subtask_loss = token_loss_mask is not None
-        # When SS fires: CE on GT via VLM-only; action via a single joint on predictions.
-        if ss_applied and need_subtask_loss:
-            prefix_out = self._forward_prefix_for_subtask_ce(
-                images,
-                img_masks,
-                tokens,
-                masks,
-                token_ar_mask,
-            )
-            subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+        # SS+CE dual graphs belong in ``iter_backward_losses``; here only condition actions.
+        need_subtask_ce = token_loss_mask is not None and compute_subtask_ce and not ss_applied
+        cached_images = self._embed_images(images, img_masks) if ss_applied else None
+        if ss_applied:
             _, suffix_out = self._forward_joint_prefix_suffix(
                 images,
                 img_masks,
@@ -1128,7 +1139,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 suffix_pad_masks,
                 suffix_att_masks,
                 adarms_cond,
+                cached_images=cached_images,
             )
+            subtask_loss = None
         else:
             prefix_out, suffix_out = self._forward_joint_prefix_suffix(
                 images,
@@ -1141,18 +1154,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 suffix_att_masks,
                 adarms_cond,
             )
-            subtask_loss = None
-            if need_subtask_loss:
-                subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+            subtask_loss = (
+                self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+                if need_subtask_ce
+                else None
+            )
 
-        def action_out_proj_func(suffix_out):
-            return self._apply_action_out_proj(suffix_out)
-
-        v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
+        v_t = self._apply_checkpoint(self._apply_action_out_proj, suffix_out)
         action_loss = F.mse_loss(u_t, v_t, reduction="none")
         if not compute_action_loss:
             action_loss = action_loss.detach() * 0.0
-
         return action_loss, subtask_loss
 
     @torch.no_grad()
@@ -1691,7 +1702,7 @@ class PI05Policy(PreTrainedPolicy):
         return fixed_state_dict
 
     def get_optim_params(self) -> dict:
-        if self.config.enable_subtask_loss and self.config.optimizer_lr_language is not None:
+        if self.config.enable_subtask_loss:
             return dict(filter(lambda kv: kv[1].requires_grad, self.named_parameters()))
         return self.parameters()
 
@@ -1856,13 +1867,9 @@ class PI05Policy(PreTrainedPolicy):
             return max_prob * min(1.0, ramped)
         return max_prob
 
-    def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
-        """Run the batch through the model and compute the loss for training."""
-        if getattr(self, "training", False):
-            self._train_step += 1
-
+    def _prepare_subtask_batch(self, batch: dict[str, Tensor]) -> tuple:
+        """Validate subtask masks and preprocess tensors shared by training forwards."""
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
-
         token_ar_mask = batch.get(OBS_LANGUAGE_TOKEN_AR_MASK)
         token_loss_mask = batch.get(OBS_LANGUAGE_TOKEN_LOSS_MASK)
         if self.config.enable_subtask_loss:
@@ -1879,24 +1886,51 @@ class PI05Policy(PreTrainedPolicy):
                 )
 
         images, img_masks = self._preprocess_images(batch)
-
         actions = self.prepare_action(batch)
-
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
+        return tokens, masks, token_ar_mask, token_loss_mask, images, img_masks, actions, noise, time
+
+    def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
+        """Run the batch through the model and compute the loss for training."""
+        if getattr(self, "training", False):
+            self._train_step += 1
+
+        (
+            tokens,
+            masks,
+            token_ar_mask,
+            token_loss_mask,
+            images,
+            img_masks,
+            actions,
+            noise,
+            time,
+        ) = self._prepare_subtask_batch(batch)
 
         train_mode = self.config.subtask_train_mode
         compute_action_loss = train_mode != "subtask_only"
-        compute_subtask_loss = (
+        # Skip CE when weight is 0 (avoids an extra VLM graph under SS).
+        subtask_weight = (
+            self._effective_subtask_weight()
+            if self.config.enable_subtask_loss and train_mode != "action_only" and token_loss_mask is not None
+            else 0.0
+        )
+        compute_subtask_ce = (
             self.config.enable_subtask_loss
             and train_mode != "action_only"
             and token_loss_mask is not None
+            and subtask_weight > 0.0
         )
+        ss_loss_mask = token_loss_mask if self.config.enable_subtask_loss else None
         scheduled_sampling_prob = (
             self._effective_scheduled_sampling_prob()
             if getattr(self, "training", False) and self.config.enable_subtask_loss and compute_action_loss
             else 0.0
         )
+        if getattr(self, "_skip_ss_once", False):
+            scheduled_sampling_prob = 0.0
+            self._skip_ss_once = False
 
         losses, subtask_loss = self.model.forward(
             images,
@@ -1907,28 +1941,26 @@ class PI05Policy(PreTrainedPolicy):
             noise,
             time,
             token_ar_mask=token_ar_mask,
-            token_loss_mask=token_loss_mask if compute_subtask_loss else None,
+            token_loss_mask=ss_loss_mask,
             scheduled_sampling_prob=scheduled_sampling_prob,
             compute_action_loss=compute_action_loss,
+            compute_subtask_ce=compute_subtask_ce,
         )
 
         original_action_dim = self.config.output_features[ACTION].shape[0]
         losses = losses[:, :, :original_action_dim]
-
         loss_dict: dict = {
             "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
+            "subtask_loss_weight_effective": subtask_weight,
         }
         if subtask_loss is not None:
             loss_dict["subtask_loss"] = subtask_loss.mean().item()
-
-        subtask_weight = self._effective_subtask_weight() if compute_subtask_loss else 0.0
-        loss_dict["subtask_loss_weight_effective"] = subtask_weight
         if compute_action_loss and self.config.enable_subtask_loss:
             loss_dict["subtask_scheduled_sampling_prob_effective"] = scheduled_sampling_prob
 
         if reduction == "none":
             per_sample_loss = losses.mean(dim=(1, 2))
-            if subtask_loss is not None and compute_subtask_loss and subtask_weight > 0.0:
+            if subtask_loss is not None and compute_subtask_ce and subtask_weight > 0.0:
                 per_sample_loss = per_sample_loss + subtask_weight * subtask_loss
             loss_dict["loss"] = per_sample_loss.mean().item()
             return per_sample_loss, loss_dict
@@ -1939,15 +1971,107 @@ class PI05Policy(PreTrainedPolicy):
             loss_dict["action_subtask_loss_ratio"] = (
                 action_loss.item() / max(subtask_loss.mean().item(), 1e-8)
             )
-
         if train_mode == "subtask_only" and subtask_loss is not None:
             loss = subtask_weight * subtask_loss.mean()
-        elif train_mode == "action_only" or not compute_subtask_loss or subtask_loss is None:
+        elif train_mode == "action_only" or not compute_subtask_ce or subtask_loss is None:
             loss = action_loss
         else:
             loss = action_loss + subtask_weight * subtask_loss.mean()
         loss_dict["loss"] = loss.item()
         return loss, loss_dict
+
+    def iter_backward_losses(self, batch: dict[str, Tensor], reduction: str = "mean"):
+        """Yield CE then action under SS so each can be backward'd before the next graph.
+
+        Non-SS (or CE-off) steps just delegate to ``forward``.
+        """
+        if reduction == "none" or not self.config.enable_subtask_loss:
+            yield self.forward(batch, reduction=reduction)
+            return
+
+        if getattr(self, "training", False):
+            self._train_step += 1
+        weight = self._effective_subtask_weight()
+        ss_prob = (
+            self._effective_scheduled_sampling_prob()
+            if self.config.subtask_train_mode == "joint" and weight > 0.0
+            else 0.0
+        )
+        if ss_prob <= 0.0:
+            if getattr(self, "training", False):
+                self._train_step -= 1
+            yield self.forward(batch, reduction=reduction)
+            return
+
+        (
+            tokens,
+            masks,
+            token_ar_mask,
+            token_loss_mask,
+            images,
+            img_masks,
+            actions,
+            noise,
+            time,
+        ) = self._prepare_subtask_batch(batch)
+        action_tokens, action_masks, action_ar_mask, ss_applied = (
+            self.model._maybe_apply_scheduled_sampling(
+                images, img_masks, tokens, masks, token_ar_mask, token_loss_mask, ss_prob
+            )
+        )
+        self.model._last_ss_applied = ss_applied
+        if not ss_applied:
+            # Already resolved SS this step — force forward to skip a second coin-flip.
+            if getattr(self, "training", False):
+                self._train_step -= 1
+            self._skip_ss_once = True
+            yield self.forward(batch, reduction=reduction)
+            return
+
+        # SS hit: CE then action; free CE tensors after backward resumes here.
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+        cached_images = self.model._embed_images(images, img_masks)
+        prefix_out = self.model._forward_prefix_for_subtask_ce(
+            images, img_masks, tokens, masks, token_ar_mask, cached_images=cached_images
+        )
+        subtask_loss = self.model._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+        subtask_loss_log = subtask_loss.mean().item()
+        ce_term = weight * subtask_loss.mean()
+        yield ce_term, {"partial": True, "subtask_loss": subtask_loss_log}
+        del ce_term, prefix_out, subtask_loss
+        # CE backward freed the embed graph; reuse values as constants for the action pass.
+        cached_images = (cached_images[0].detach(), cached_images[1].detach())
+
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.model.embed_suffix(x_t, time)
+        _, suffix_out = self.model._forward_joint_prefix_suffix(
+            images,
+            img_masks,
+            action_tokens,
+            action_masks,
+            action_ar_mask,
+            suffix_embs,
+            suffix_pad_masks,
+            suffix_att_masks,
+            adarms_cond,
+            cached_images=cached_images,
+        )
+        v_t = self.model._apply_checkpoint(self.model._apply_action_out_proj, suffix_out)
+        action_dim = self.config.output_features[ACTION].shape[0]
+        action_losses = F.mse_loss(u_t, v_t, reduction="none")[:, :, :action_dim]
+        action_loss = action_losses.mean()
+        ce_log = weight * subtask_loss_log
+        yield action_loss, {
+            "loss": float(action_loss.item() + ce_log),
+            "action_loss": action_loss.item(),
+            "subtask_loss": subtask_loss_log,
+            "subtask_loss_weight_effective": weight,
+            "subtask_scheduled_sampling_prob_effective": ss_prob,
+            "action_subtask_loss_ratio": action_loss.item() / max(subtask_loss_log, 1e-8),
+            "loss_per_dim": action_losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
+            "ss_split_backward": True,
+        }
 
     def _get_default_peft_targets(self) -> dict[str, any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""

@@ -308,8 +308,75 @@ def test_scheduled_sampling_truncates_before_generate(monkeypatch):
     assert out_ar is not None
 
 
-def test_scheduled_sampling_uses_prefix_only_ce_and_single_joint(monkeypatch):
-    """SS path: VLM-only CE on GT + one joint forward on predictions (not two joints)."""
+def test_boundary_next_subtask_cyclic_last_phase():
+    from lerobot.policies.pi05.subtask_config_utils import (
+        BoundaryNextSubtaskDataset,
+        build_boundary_next_subtask_texts,
+        split_current_and_next_subtask,
+    )
+
+    class _FakeHF:
+        def __init__(self, rows: list[dict]):
+            self._rows = rows
+            self.column_names = list(rows[0].keys())
+
+        def __len__(self):
+            return len(self._rows)
+
+        def __getitem__(self, index):
+            return self._rows[int(index)]
+
+    # Episode: AAA BBB — boundary_frames=2; last phase cycles Next to first phase "A".
+    rows = []
+    for frame_i, sub in enumerate(["A", "A", "A", "B", "B", "B"]):
+        rows.append(
+            {
+                "episode_index": 0,
+                "frame_index": frame_i,
+                "index": 100 + frame_i,
+                "subtask": sub,
+            }
+        )
+    texts, boundary_cands = build_boundary_next_subtask_texts(
+        _FakeHF(rows), subtask_key="subtask", boundary_frames=2
+    )
+    assert texts[100] == "A"  # dist to B = 3
+    assert texts[101] == "A | Next: B"  # dist = 2
+    assert texts[102] == "A | Next: B"  # dist = 1
+    assert texts[103] == "B | Next: A"  # last phase, dist to end = 2
+    assert texts[104] == "B | Next: A"
+    assert texts[105] == "B | Next: A"  # dist = 0
+    assert "A | Next: B" in boundary_cands
+    assert "B | Next: A" in boundary_cands
+
+    curr, nxt = split_current_and_next_subtask("B | Next: A")
+    assert curr == "B" and nxt == "A"
+    assert split_current_and_next_subtask("A") == ("A", None)
+
+    class _Base:
+        def __init__(self):
+            self.meta = "meta"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _index):
+            return {"index": torch.tensor(101), "subtask": "A", "other": 1}
+
+    wrapped = BoundaryNextSubtaskDataset(_Base(), texts, subtask_key="subtask")
+    item = wrapped[0]
+    assert item["subtask"] == "A | Next: B"
+    assert item["other"] == 1
+    assert wrapped.meta == "meta"
+
+
+def test_boundary_next_requires_subtask_loss():
+    with pytest.raises(ValueError, match="enable_subtask_loss"):
+        PI05Config(enable_subtask_loss=False, subtask_predict_next_at_boundary=True)
+
+
+def test_scheduled_sampling_forward_skips_ce(monkeypatch):
+    """``model.forward`` under SS only runs action joint; CE is via ``iter_backward_losses``."""
     config = PI05Config(
         enable_subtask_loss=True,
         subtask_scheduled_sampling_prob=1.0,
@@ -322,6 +389,7 @@ def test_scheduled_sampling_uses_prefix_only_ce_and_single_joint(monkeypatch):
     model.config = config
     model.training = True
     model.gradient_checkpointing_enabled = True
+    model._last_ss_applied = False
 
     bsize, lang_len = 1, 4
     tokens = torch.tensor([[11, 12, 13, 14]])
@@ -332,16 +400,7 @@ def test_scheduled_sampling_uses_prefix_only_ce_and_single_joint(monkeypatch):
     pred_masks = masks.clone()
     pred_ar = ar.clone()
 
-    def _fake_ss(*_args, **_kwargs):
-        return pred_tokens, pred_masks, pred_ar, True
-
-    prefix_ce_calls: list[tuple] = []
     joint_calls: list[tuple] = []
-
-    def _fake_prefix_ce(images, img_masks, tok, msk, token_ar_mask):
-        prefix_ce_calls.append((tok.clone(), msk.clone(), None if token_ar_mask is None else token_ar_mask.clone()))
-        # Shape matches embed_prefix output length used by _compute_subtask_loss (lang slice).
-        return torch.zeros(bsize, lang_len, 8)
 
     def _fake_joint(
         images,
@@ -353,14 +412,101 @@ def test_scheduled_sampling_uses_prefix_only_ce_and_single_joint(monkeypatch):
         suffix_pad_masks,
         suffix_att_masks,
         adarms_cond,
+        cached_images=None,
     ):
-        joint_calls.append((tok.clone(), msk.clone(), None if token_ar_mask is None else token_ar_mask.clone()))
-        prefix_out = torch.zeros(bsize, lang_len, 8)
-        suffix_out = torch.zeros(bsize, config.chunk_size, 8)
-        return prefix_out, suffix_out
+        joint_calls.append((tok.clone(), msk.clone()))
+        return torch.zeros(bsize, lang_len, 8), torch.zeros(bsize, config.chunk_size, 8)
 
-    monkeypatch.setattr(model, "_maybe_apply_scheduled_sampling", _fake_ss)
-    monkeypatch.setattr(model, "_forward_prefix_for_subtask_ce", _fake_prefix_ce)
+    monkeypatch.setattr(
+        model, "_maybe_apply_scheduled_sampling", lambda *_a, **_k: (pred_tokens, pred_masks, pred_ar, True)
+    )
+    monkeypatch.setattr(model, "_forward_joint_prefix_suffix", _fake_joint)
+    monkeypatch.setattr(
+        model,
+        "_embed_images",
+        lambda *_a, **_k: (torch.zeros(bsize, 1, 8), torch.ones(bsize, 1, dtype=torch.bool)),
+    )
+    monkeypatch.setattr(
+        model,
+        "embed_suffix",
+        lambda *_a, **_k: (
+            torch.zeros(bsize, config.chunk_size, 8),
+            torch.ones(bsize, config.chunk_size, dtype=torch.bool),
+            torch.zeros(bsize, config.chunk_size),
+            torch.zeros(bsize, 8),
+        ),
+    )
+    monkeypatch.setattr(model, "_apply_checkpoint", lambda func, *a, **k: func(*a, **k))
+    monkeypatch.setattr(
+        model,
+        "_apply_action_out_proj",
+        lambda suffix: torch.zeros_like(suffix[..., : config.max_action_dim]),
+    )
+
+    images = [torch.zeros(bsize, 3, 8, 8)]
+    img_masks = [torch.ones(bsize, dtype=torch.bool)]
+    actions = torch.zeros(bsize, config.chunk_size, config.max_action_dim)
+
+    action_loss, subtask_loss = model.forward(
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        torch.zeros_like(actions),
+        torch.zeros(bsize),
+        token_ar_mask=ar,
+        token_loss_mask=loss_mask,
+        scheduled_sampling_prob=1.0,
+        compute_subtask_ce=True,
+    )
+
+    assert subtask_loss is None
+    assert action_loss.shape[0] == bsize
+    assert model._last_ss_applied is True
+    assert len(joint_calls) == 1
+    assert torch.equal(joint_calls[0][0], pred_tokens)
+
+
+def test_scheduled_sampling_skips_ce_when_disabled(monkeypatch):
+    """When compute_subtask_ce=False, SS should only run the action joint."""
+    config = PI05Config(
+        enable_subtask_loss=True,
+        subtask_scheduled_sampling_prob=1.0,
+        chunk_size=2,
+        n_action_steps=2,
+        max_action_dim=4,
+        max_state_dim=4,
+    )
+    model = PI05Pytorch.__new__(PI05Pytorch)
+    model.config = config
+    model.training = True
+    model.gradient_checkpointing_enabled = False
+    model._last_ss_applied = False
+
+    bsize = 1
+    tokens = torch.tensor([[11, 12, 13, 14]])
+    masks = torch.ones(bsize, 4, dtype=torch.bool)
+    loss_mask = torch.tensor([[False, False, True, True]])
+    ar = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
+    pred_tokens = torch.tensor([[11, 12, 99, 98]])
+
+    monkeypatch.setattr(
+        model,
+        "_maybe_apply_scheduled_sampling",
+        lambda *_a, **_k: (pred_tokens, masks.clone(), ar.clone(), True),
+    )
+    monkeypatch.setattr(
+        model,
+        "_forward_prefix_for_subtask_ce",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("CE should be skipped")),
+    )
+    joint_calls = []
+
+    def _fake_joint(*args, **kwargs):
+        joint_calls.append(args[2])
+        return torch.zeros(bsize, 4, 8), torch.zeros(bsize, config.chunk_size, 8)
+
     monkeypatch.setattr(model, "_forward_joint_prefix_suffix", _fake_joint)
     monkeypatch.setattr(
         model,
@@ -372,39 +518,30 @@ def test_scheduled_sampling_uses_prefix_only_ce_and_single_joint(monkeypatch):
             torch.zeros(bsize, 8),
         ),
     )
+    monkeypatch.setattr(model, "_apply_checkpoint", lambda func, *a, **k: func(*a, **k))
     monkeypatch.setattr(
         model,
-        "_compute_subtask_loss",
-        lambda *_a, **_k: torch.zeros(bsize),
+        "_apply_action_out_proj",
+        lambda suffix: torch.zeros(bsize, config.chunk_size, config.max_action_dim),
     )
-    monkeypatch.setattr(model, "_apply_checkpoint", lambda func, *a, **k: func(*a, **k))
-    monkeypatch.setattr(model, "_apply_action_out_proj", lambda suffix: torch.zeros_like(suffix[..., : config.max_action_dim]))
-
-    images = [torch.zeros(bsize, 3, 8, 8)]
-    img_masks = [torch.ones(bsize, dtype=torch.bool)]
-    actions = torch.zeros(bsize, config.chunk_size, config.max_action_dim)
-    noise = torch.zeros_like(actions)
-    time = torch.zeros(bsize)
 
     action_loss, subtask_loss = model.forward(
-        images,
-        img_masks,
+        [torch.zeros(bsize, 3, 8, 8)],
+        [torch.ones(bsize, dtype=torch.bool)],
         tokens,
         masks,
-        actions,
-        noise,
-        time,
+        torch.zeros(bsize, config.chunk_size, config.max_action_dim),
+        torch.zeros(bsize, config.chunk_size, config.max_action_dim),
+        torch.zeros(bsize),
         token_ar_mask=ar,
         token_loss_mask=loss_mask,
         scheduled_sampling_prob=1.0,
+        compute_subtask_ce=False,
     )
-
-    assert subtask_loss is not None
-    assert action_loss.shape[0] == bsize
-    assert len(prefix_ce_calls) == 1
+    assert subtask_loss is None
     assert len(joint_calls) == 1
-    assert torch.equal(prefix_ce_calls[0][0], tokens)
-    assert torch.equal(joint_calls[0][0], pred_tokens)
+    assert torch.equal(joint_calls[0], pred_tokens)
+    assert action_loss.shape[0] == bsize
 
 
 def test_validate_pi05_subtask_dataset_requires_column():
