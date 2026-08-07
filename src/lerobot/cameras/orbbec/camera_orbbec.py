@@ -35,7 +35,11 @@ from ..camera import Camera
 from ..configs import ColorMode
 from ..utils import get_cv2_rotation
 from .configuration_orbbec import OrbbecCameraConfig
-from .image_utils import color_frame_to_rgb
+from .image_utils import (
+    apply_cv2_rotation_to_intrinsics,
+    color_frame_to_rgb,
+    opencv_intrinsics_from_orbbec,
+)
 
 if TYPE_CHECKING or is_package_available("pyorbbecsdk2", import_name="pyorbbecsdk"):
     from pyorbbecsdk import Config, Context, Device, OBError, OBFormat, OBSensorType, Pipeline, VideoStreamProfile
@@ -128,6 +132,8 @@ class OrbbecCamera(Camera):
         self.latest_timestamp: float | None = None
         self.new_frame_event: Event = Event()
         self.rotation: int | None = get_cv2_rotation(config.rotation)
+        self._camera_matrix: NDArray[Any] | None = None
+        self._dist_coeffs: NDArray[Any] | None = None
 
         if self.height and self.width:
             self.capture_width, self.capture_height = self.width, self.height
@@ -197,6 +203,7 @@ class OrbbecCamera(Camera):
             raise ConnectionError(f"Failed to start Orbbec pipeline for {self}.") from exc
 
         self._sync_capture_dimensions()
+        self._load_color_intrinsics()
         self._start_read_thread()
 
         if warmup:
@@ -216,6 +223,75 @@ class OrbbecCamera(Camera):
                     )
 
         logger.info("%s connected (%dx%d @ %sfps).", self, self.capture_width, self.capture_height, self.fps)
+
+    def _load_color_intrinsics(self) -> None:
+        """Read factory color intrinsics from the active stream profile (OrbbecSDK)."""
+        self._camera_matrix = None
+        self._dist_coeffs = None
+        if self._color_profile is None:
+            return
+
+        try:
+            intrinsic = self._color_profile.get_intrinsic()
+            distortion = self._color_profile.get_distortion()
+        except Exception:
+            logger.exception("%s failed to read color intrinsics from stream profile", self)
+            return
+
+        fx = float(getattr(intrinsic, "fx", 0.0))
+        fy = float(getattr(intrinsic, "fy", 0.0))
+        if fx <= 1e-6 or fy <= 1e-6:
+            if self._pipeline is not None:
+                try:
+                    cam_param = self._pipeline.get_camera_param()
+                    intrinsic = cam_param.rgb_intrinsic
+                    distortion = cam_param.rgb_distortion
+                    fx = float(intrinsic.fx)
+                    fy = float(intrinsic.fy)
+                except Exception:
+                    logger.warning("%s get_camera_param() fallback failed", self)
+            if fx <= 1e-6 or fy <= 1e-6:
+                logger.warning(
+                    "%s color intrinsics unavailable (fx/fy ~ 0); callers should fall back to estimate.",
+                    self,
+                )
+                return
+
+        stream_w = int(self.width or self._color_profile.get_width())
+        stream_h = int(self.height or self._color_profile.get_height())
+        k, dist = opencv_intrinsics_from_orbbec(
+            intrinsic,
+            distortion,
+            stream_width=stream_w,
+            stream_height=stream_h,
+        )
+        k, out_w, out_h = apply_cv2_rotation_to_intrinsics(k, stream_w, stream_h, self.rotation)
+        self._camera_matrix = k
+        self._dist_coeffs = dist
+        logger.info(
+            "%s color intrinsics fx=%.2f fy=%.2f cx=%.2f cy=%.2f (frame %dx%d)",
+            self,
+            float(k[0, 0]),
+            float(k[1, 1]),
+            float(k[0, 2]),
+            float(k[1, 2]),
+            out_w,
+            out_h,
+        )
+
+    def get_intrinsics(self) -> dict[str, Any] | None:
+        """Return OpenCV-style color intrinsics if available after ``connect()``.
+
+        Keys: ``camera_matrix`` (3x3), ``dist_coeffs`` (Nx1), ``width``, ``height``.
+        """
+        if self._camera_matrix is None or self._dist_coeffs is None:
+            return None
+        return {
+            "camera_matrix": self._camera_matrix.copy(),
+            "dist_coeffs": self._dist_coeffs.copy(),
+            "width": int(self.capture_width or self.width or 0),
+            "height": int(self.capture_height or self.height or 0),
+        }
 
     def _sync_capture_dimensions(self) -> None:
         if self._color_profile is None:
@@ -357,5 +433,7 @@ class OrbbecCamera(Camera):
         self._pipeline = None
         self._device = None
         self._color_profile = None
+        self._camera_matrix = None
+        self._dist_coeffs = None
         self._join_read_thread()
         logger.info("%s disconnected.", self)

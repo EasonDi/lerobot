@@ -1,0 +1,31 @@
+{
+  "hand": "right",
+  "face_ids": {
+    "+Z": 7,
+    "-Z": 8,
+    "+X": 9,
+    "-X": 10,
+    "+Y": 11,
+    "-Y": 12
+  },
+  "face_yaws_deg": {
+    "+Z": 0.0,
+    "-Z": 0.0,
+    "+X": 0.0,
+    "-X": 0.0,
+    "+Y": 0.0,
+    "-Y": 0.0
+  },
+  "cube_length_m": 0.06,
+  "cube_half_size_m": 0.04,
+  "mean_reproj_err_px": 0.95844697049576,
+  "num_frames_used": 5,
+  "faces_seen": [
+    "+X",
+    "+Y",
+    "+Z",
+    "-X",
+    "-Y",
+    "-Z"
+  ]
+}

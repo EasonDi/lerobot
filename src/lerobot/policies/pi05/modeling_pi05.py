@@ -18,6 +18,7 @@ import builtins
 import logging
 import math
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
@@ -725,6 +726,36 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.paligemma_with_expert.paligemma.model.vision_tower.gradient_checkpointing = False
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = False
         logging.info("Disabled gradient checkpointing for PI05Pytorch model")
+
+    @contextmanager
+    def _without_gradient_checkpointing(self):
+        """Temporarily disable GC (silent) for a scope, then restore prior flags.
+
+        Used for SS-split subtask CE so the first ``backward`` does not run HF/non-reentrant
+        checkpoints on the language tower before the action joint's checkpointed backward.
+        """
+        lm = self.paligemma_with_expert.paligemma.model.language_model
+        vt = self.paligemma_with_expert.paligemma.model.vision_tower
+        expert = self.paligemma_with_expert.gemma_expert.model
+        prev = (
+            self.gradient_checkpointing_enabled,
+            bool(getattr(lm, "gradient_checkpointing", False)),
+            bool(getattr(vt, "gradient_checkpointing", False)),
+            bool(getattr(expert, "gradient_checkpointing", False)),
+        )
+        self.gradient_checkpointing_enabled = False
+        lm.gradient_checkpointing = False
+        vt.gradient_checkpointing = False
+        expert.gradient_checkpointing = False
+        try:
+            yield
+        finally:
+            (
+                self.gradient_checkpointing_enabled,
+                lm.gradient_checkpointing,
+                vt.gradient_checkpointing,
+                expert.gradient_checkpointing,
+            ) = prev
 
     def _rtc_enabled(self):
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
@@ -2028,21 +2059,23 @@ class PI05Policy(PreTrainedPolicy):
             yield self.forward(batch, reduction=reduction)
             return
 
-        # SS hit: CE then action; free CE tensors after backward resumes here.
+        # SS hit: CE then action. Keep GC off through CE ``yield``/backward so the language
+        # tower is not checkpoint-backward'd twice in one step (non-reentrant conflict).
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
-        cached_images = self.model._embed_images(images, img_masks)
-        prefix_out = self.model._forward_prefix_for_subtask_ce(
-            images, img_masks, tokens, masks, token_ar_mask, cached_images=cached_images
-        )
-        subtask_loss = self.model._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
-        subtask_loss_log = subtask_loss.mean().item()
-        ce_term = weight * subtask_loss.mean()
-        yield ce_term, {"partial": True, "subtask_loss": subtask_loss_log}
-        del ce_term, prefix_out, subtask_loss
-        # CE backward freed the embed graph; reuse values as constants for the action pass.
-        cached_images = (cached_images[0].detach(), cached_images[1].detach())
+        with self.model._without_gradient_checkpointing():
+            cached_images = self.model._embed_images(images, img_masks)
+            prefix_out = self.model._forward_prefix_for_subtask_ce(
+                images, img_masks, tokens, masks, token_ar_mask, cached_images=cached_images
+            )
+            subtask_loss = self.model._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+            subtask_loss_log = subtask_loss.mean().item()
+            ce_term = weight * subtask_loss.mean()
+            yield ce_term, {"partial": True, "subtask_loss": subtask_loss_log}
+            del ce_term, prefix_out, subtask_loss
+            # CE backward freed the embed graph; reuse values as constants for the action pass.
+            cached_images = (cached_images[0].detach(), cached_images[1].detach())
 
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.model.embed_suffix(x_t, time)
         _, suffix_out = self.model._forward_joint_prefix_suffix(

@@ -178,6 +178,17 @@ class Camera(abc.ABC):
         )
         return self.async_read()
 
+    def get_intrinsics(self) -> dict[str, Any] | None:
+        """Optional OpenCV-style intrinsics after ``connect()``.
+
+        Returns:
+            ``None`` when unavailable. Otherwise a dict with:
+            - ``camera_matrix``: (3, 3) float array
+            - ``dist_coeffs``: (N, 1) float array
+            - ``width`` / ``height``: pixel size the matrix applies to
+        """
+        return None
+
     @abc.abstractmethod
     def disconnect(self) -> None:
         """Disconnect from the camera and release resources."""

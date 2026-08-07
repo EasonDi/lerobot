@@ -1031,3 +1031,189 @@ def test_pigemma_rmsnorm_adaptive_dense_accepts_bf16_cond_with_fp32_weights():
     assert out.dtype == torch.bfloat16
     assert gate is not None
     assert gate.dtype == torch.bfloat16
+
+
+def _fake_gc_modules():
+    """Minimal stand-ins for paligemma/expert GC flags."""
+
+    class _Flag:
+        def __init__(self, enabled: bool = True):
+            self.gradient_checkpointing = enabled
+
+    return _Flag(True), _Flag(True), _Flag(True)
+
+
+def test_without_gradient_checkpointing_restores_flags():
+    lm, vt, expert = _fake_gc_modules()
+    model = PI05Pytorch.__new__(PI05Pytorch)
+    model.gradient_checkpointing_enabled = True
+    model.paligemma_with_expert = type(
+        "PWE",
+        (),
+        {
+            "paligemma": type(
+                "PG",
+                (),
+                {"model": type("M", (), {"language_model": lm, "vision_tower": vt})()},
+            )(),
+            "gemma_expert": type("GE", (), {"model": expert})(),
+        },
+    )()
+
+    with model._without_gradient_checkpointing():
+        assert model.gradient_checkpointing_enabled is False
+        assert lm.gradient_checkpointing is False
+        assert vt.gradient_checkpointing is False
+        assert expert.gradient_checkpointing is False
+
+    assert model.gradient_checkpointing_enabled is True
+    assert lm.gradient_checkpointing is True
+    assert vt.gradient_checkpointing is True
+    assert expert.gradient_checkpointing is True
+
+
+def test_ss_split_disables_gc_only_during_ce(monkeypatch):
+    """CE yield runs with GC off; action joint runs after GC is restored."""
+    config = PI05Config(
+        enable_subtask_loss=True,
+        subtask_loss_weight=1.0,
+        subtask_scheduled_sampling_prob=1.0,
+        chunk_size=2,
+        n_action_steps=2,
+        max_action_dim=4,
+        max_state_dim=4,
+        input_features={OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(4,))},
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(4,))},
+    )
+    lm, vt, expert = _fake_gc_modules()
+    model = PI05Pytorch.__new__(PI05Pytorch)
+    model.config = config
+    model.training = True
+    model.gradient_checkpointing_enabled = True
+    model._last_ss_applied = False
+    model.paligemma_with_expert = type(
+        "PWE",
+        (),
+        {
+            "paligemma": type(
+                "PG",
+                (),
+                {"model": type("M", (), {"language_model": lm, "vision_tower": vt})()},
+            )(),
+            "gemma_expert": type("GE", (), {"model": expert})(),
+        },
+    )()
+
+    gc_during_ce: list[bool] = []
+    gc_during_action: list[bool] = []
+    bsize = 1
+    tokens = torch.tensor([[11, 12, 13, 14]])
+    masks = torch.ones(bsize, 4, dtype=torch.bool)
+    loss_mask = torch.tensor([[False, False, True, True]])
+    ar = torch.tensor([[0, 0, 1, 1]], dtype=torch.int32)
+    pred = torch.tensor([[11, 12, 99, 98]])
+
+    def _embed_images(*_a, **_k):
+        gc_during_ce.append(model.gradient_checkpointing_enabled)
+        return torch.zeros(bsize, 2, 8), torch.ones(bsize, 2, dtype=torch.bool)
+
+    def _prefix_ce(*_a, **_k):
+        gc_during_ce.append(model.gradient_checkpointing_enabled)
+        return torch.zeros(bsize, 4, 8, requires_grad=True)
+
+    def _joint(*_a, **_k):
+        gc_during_action.append(model.gradient_checkpointing_enabled)
+        return torch.zeros(bsize, 4, 8), torch.zeros(bsize, config.chunk_size, 8, requires_grad=True)
+
+    monkeypatch.setattr(model, "_embed_images", _embed_images)
+    monkeypatch.setattr(model, "_forward_prefix_for_subtask_ce", _prefix_ce)
+    monkeypatch.setattr(model, "_compute_subtask_loss", lambda *_a, **_k: torch.zeros(bsize, requires_grad=True))
+    monkeypatch.setattr(
+        model, "_maybe_apply_scheduled_sampling", lambda *_a, **_k: (pred, masks.clone(), ar.clone(), True)
+    )
+    monkeypatch.setattr(model, "_forward_joint_prefix_suffix", _joint)
+    monkeypatch.setattr(
+        model,
+        "embed_suffix",
+        lambda *_a, **_k: (
+            torch.zeros(bsize, config.chunk_size, 8, requires_grad=True),
+            torch.ones(bsize, config.chunk_size, dtype=torch.bool),
+            torch.zeros(bsize, config.chunk_size),
+            torch.zeros(bsize, 8),
+        ),
+    )
+    monkeypatch.setattr(model, "_apply_checkpoint", lambda func, *a, **k: func(*a, **k))
+    monkeypatch.setattr(
+        model,
+        "_apply_action_out_proj",
+        lambda suffix: torch.zeros(bsize, config.chunk_size, config.max_action_dim, requires_grad=True),
+    )
+
+    from types import SimpleNamespace
+
+    def _prepare(batch):
+        return (
+            tokens,
+            masks,
+            ar,
+            loss_mask,
+            [torch.zeros(bsize, 3, 8, 8)],
+            [torch.ones(bsize, dtype=torch.bool)],
+            torch.zeros(bsize, config.chunk_size, config.max_action_dim),
+            torch.zeros(bsize, config.chunk_size, config.max_action_dim),
+            torch.zeros(bsize),
+        )
+
+    policy = SimpleNamespace(
+        config=config,
+        model=model,
+        training=True,
+        _train_step=0,
+        _prepare_subtask_batch=_prepare,
+        _effective_subtask_weight=lambda: 1.0,
+        _effective_scheduled_sampling_prob=lambda: 1.0,
+    )
+
+    terms = []
+    for term, meta in PI05Policy.iter_backward_losses(policy, {}):
+        term.backward(retain_graph=False)
+        terms.append(meta)
+
+    assert len(terms) == 2
+    assert terms[0].get("partial") is True
+    assert terms[1].get("ss_split_backward") is True
+    assert gc_during_ce and all(flag is False for flag in gc_during_ce)
+    assert gc_during_action and all(flag is True for flag in gc_during_action)
+    assert model.gradient_checkpointing_enabled is True
+
+
+def test_dual_backward_safe_when_first_pass_skips_checkpoint():
+    """Mirrors SS split: first backward without checkpoint, second with nested checkpoint."""
+
+    class Tower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(4, 4)
+
+        def forward(self, x):
+            def layer(h):
+                return self.lin(h)
+
+            # Inner non-reentrant checkpoint (joint path style).
+            return torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False, preserve_rng_state=False)
+
+    tower = Tower()
+    x = torch.randn(2, 4, requires_grad=True)
+
+    # Pass 1: no checkpoint (CE-style).
+    ce = tower.lin(x).pow(2).mean()
+    ce.backward()
+
+    # Pass 2: outer + inner checkpoint (action joint style) — must not raise.
+    def outer(h):
+        return tower(h)
+
+    y = torch.utils.checkpoint.checkpoint(
+        outer, x.detach().requires_grad_(True), use_reentrant=False, preserve_rng_state=False
+    )
+    y.pow(2).mean().backward()
