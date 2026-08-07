@@ -11,6 +11,7 @@
 # Unless required by applicable law or governing permissions and
 # limitations under the License.
 
+from .aruco_gp_streamer import ArucoCrpGpStreamer
 from .bi_aruco_cubes import BiArucoCubes
 from .bi_aruco_crp_mapper import ArucoCrpEeMapConfig, ArucoCrpEeMapper, aruco_action_to_ee_dict
 from .config_bi_aruco_cubes import BiArucoCubesConfig
@@ -19,6 +20,7 @@ from .cube_yaw_calibration import load_yaw_calibration, save_yaw_calibration
 __all__ = [
     "ArucoCrpEeMapConfig",
     "ArucoCrpEeMapper",
+    "ArucoCrpGpStreamer",
     "BiArucoCubes",
     "BiArucoCubesConfig",
     "aruco_action_to_ee_dict",

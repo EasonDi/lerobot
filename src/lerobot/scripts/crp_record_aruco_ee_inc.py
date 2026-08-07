@@ -22,6 +22,12 @@ Control:
   - Clutch off → hold last GP command.
   - ``left_gripper`` in ``[0,1]`` (1=open) → CRP GOT0 in ``[0,1000]``.
 
+Streaming (teleop):
+  ArUco / camera updates are sparse (~30 Hz). Each new mapped EE sample is LPF'd and
+  linearly interpolated (smoothstep) up to ``aruco_gp_stream_hz`` (default 100) on a
+  background thread so GP commands are not throttled by ``dataset.fps``. Dataset frames
+  still follow ``dataset.fps``.
+
 Uses one cube: leave the right cube unused (or do not print right IDs). Mapping lives in
 ``lerobot.teleoperators.bi_aruco_cubes.bi_aruco_crp_mapper``.
 
@@ -36,6 +42,7 @@ python -m lerobot.scripts.crp_record_aruco_ee_inc \\
     --teleop.camera.serial_number=CP0T263000CW \\
     --teleop.left_calibration_path=examples/aruco_cubes/calib/left_yaws.json \\
     --aruco_position_scale=10 \\
+    --aruco_gp_stream_hz=100 \\
     --dataset.repo_id=<user>/crp_aruco_ee_inc \\
     --dataset.num_episodes=10 \\
     --dataset.single_task="Pick and place" \\
@@ -88,6 +95,7 @@ from lerobot.robots.crp_arm import CRPArm  # noqa: F401
 from lerobot.robots.crp_arm.crp_arm import resolve_crp_joint_value
 from lerobot.teleoperators import Teleoperator, TeleoperatorConfig, make_teleoperator_from_config
 from lerobot.teleoperators.bi_aruco_cubes import BiArucoCubes  # noqa: F401
+from lerobot.teleoperators.bi_aruco_cubes.aruco_gp_streamer import ArucoCrpGpStreamer
 from lerobot.teleoperators.bi_aruco_cubes.bi_aruco_crp_mapper import (
     ArucoCrpEeMapConfig,
     ArucoCrpEeMapper,
@@ -228,6 +236,11 @@ class RecordConfig:
     aruco_fixed_roll_deg: float = 0.0
     aruco_fixed_pitch_deg: float = 0.0
     aruco_fixed_yaw_deg: float = 0.0
+    # Sparse ArUco samples → fixed-rate GP stream (decoupled from dataset.fps).
+    aruco_gp_stream_hz: float = 100.0
+    aruco_gp_segment_s: float = 1.0 / 30.0
+    aruco_gp_target_lpf: float = 0.45
+    aruco_gp_gripper_lpf: float = 0.45
 
     def __post_init__(self):
         policy_path = parser.get_path_arg("policy")
@@ -270,6 +283,10 @@ def record_loop(
     display_data: bool = False,
     trajectory_processor: TrajectoryProcessor | None = None,
     aruco_mapper: ArucoCrpEeMapper | None = None,
+    aruco_gp_stream_hz: float = 100.0,
+    aruco_gp_segment_s: float = 1.0 / 30.0,
+    aruco_gp_target_lpf: float = 0.45,
+    aruco_gp_gripper_lpf: float = 0.45,
 ):
     if not isinstance(robot, CRPArm):
         raise TypeError("crp_record_aruco_ee_inc requires robot.type=crp_arm (CRPArm).")
@@ -292,7 +309,7 @@ def record_loop(
     aruco_mapper.reset(p0)
     robot.init_gp_registers(trajectory_processor, p0)
     logging.info(
-        "ArUco EE-inc: p0 xyz=(%.4f %.4f %.4f) rpy=(%.1f %.1f %.1f) arm=%s",
+        "ArUco EE-inc: p0 xyz=(%.4f %.4f %.4f) rpy=(%.1f %.1f %.1f) arm=%s stream=%.1fHz record=%dfps",
         p0[0],
         p0[1],
         p0[2],
@@ -300,99 +317,124 @@ def record_loop(
         p0[4],
         p0[5],
         aruco_mapper.config.arm,
+        aruco_gp_stream_hz,
+        fps,
     )
 
-    last_got0_sent = [-10**9]
+    gp_streamer: ArucoCrpGpStreamer | None = None
+    if teleop is not None and policy is None:
+        # Teleop path: sparse ArUco samples → LPF + upsample → 100 Hz GP (not tied to dataset fps).
+        gp_streamer = ArucoCrpGpStreamer(
+            send_ee=lambda vec: robot.send_gp_endpose(trajectory_processor, vec),
+            send_got=lambda g: robot.set_GOT(0, int(g)),
+            stream_hz=aruco_gp_stream_hz,
+            default_segment_s=aruco_gp_segment_s,
+            target_lpf_alpha=aruco_gp_target_lpf,
+            gripper_lpf_alpha=aruco_gp_gripper_lpf,
+        )
+        gp_streamer.start(p0, got0=1000)
+
     was_clutch = False
     timestamp = 0
     start_episode_t = time.perf_counter()
     control_time_s = float(control_time_s) if control_time_s is not None else float("inf")
 
-    while timestamp < control_time_s:
-        start_loop_t = time.perf_counter()
+    try:
+        while timestamp < control_time_s:
+            start_loop_t = time.perf_counter()
 
-        if events.get("exit_early") or events.get("stop_recording"):
-            break
+            if events.get("exit_early") or events.get("stop_recording"):
+                break
 
-        obs = robot.get_observation()
-        obs_processed = robot_observation_processor(obs)
+            obs = robot.get_observation()
+            obs_processed = robot_observation_processor(obs)
 
-        if policy is not None and preprocessor is not None and postprocessor is not None:
-            if dataset is None:
-                raise RuntimeError("policy recording requires a dataset for action feature names.")
-            observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix="observation")
-            action_values = predict_action(
-                observation=observation_frame,
-                policy=policy,
-                device=get_safe_torch_device(policy.config.device),
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                use_amp=policy.config.use_amp,
-                task=single_task,
-                robot_type=robot.robot_type,
-            )
-            action_names = dataset.features["action"]["names"]
-            act_processed_policy: RobotAction = {
-                f"{name}": float(action_values[i]) for i, name in enumerate(action_names)
-            }
-            robot_action_to_send = robot_action_processor((act_processed_policy, obs))
-            if isinstance(robot_action_to_send, dict):
-                endpose_cmd = _ee_action_to_crp_endpose_list(robot_action_to_send)
-            else:
-                endpose_cmd = [float(x) for x in robot_action_to_send]
-            robot.send_gp_endpose(trajectory_processor, endpose_cmd)
-            action_values = act_processed_policy
-        elif teleop is not None:
-            act = teleop.get_action()
-            act_processed = teleop_action_processor((act, obs))
-
-            clutched = float(act_processed.get(f"{aruco_mapper.config.arm}_clutch", 0.0)) > 0.5
-            if clutched and not was_clutch:
-                aruco_mapper.on_clutch_engage(list(robot.get_current_endpose()))
-            was_clutch = clutched
-
-            ee6, got0, _ = aruco_mapper.step(act_processed)
-            ee_dict = aruco_action_to_ee_dict(ee6, got0)
-            robot_action_to_send = robot_action_processor((ee_dict, obs))
-            endpose_cmd = _ee_action_to_crp_endpose_list(
-                robot_action_to_send if isinstance(robot_action_to_send, dict) else ee_dict
-            )
-            robot.send_gp_endpose(trajectory_processor, endpose_cmd)
-            if got0 != last_got0_sent[0]:
-                robot.set_GOT(0, got0)
-                last_got0_sent[0] = got0
-            action_values = ee_dict
-        else:
-            logging.info("No policy or teleoperator; skipping action.")
-            continue
-
-        if dataset is not None:
-            joint_snapshot = {
-                k.removesuffix(".pos"): float(v)
-                for k, v in obs.items()
-                if k.endswith(".pos") and isinstance(v, (int, float))
-            }
-            crp_arm_joint_values = _action_values_for_dataset_from_crp_joints(dataset, joint_snapshot)
-            action_names_ds = list((dataset.features.get("action") or {}).get("names") or [])
-            if "gripper.pos" in action_names_ds and isinstance(action_values, dict) and "gripper.pos" in action_values:
-                crp_arm_joint_values = {
-                    **crp_arm_joint_values,
-                    "gripper.pos": float(action_values["gripper.pos"]),
+            if policy is not None and preprocessor is not None and postprocessor is not None:
+                if dataset is None:
+                    raise RuntimeError("policy recording requires a dataset for action feature names.")
+                observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix="observation")
+                action_values = predict_action(
+                    observation=observation_frame,
+                    policy=policy,
+                    device=get_safe_torch_device(policy.config.device),
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    use_amp=policy.config.use_amp,
+                    task=single_task,
+                    robot_type=robot.robot_type,
+                )
+                action_names = dataset.features["action"]["names"]
+                act_processed_policy: RobotAction = {
+                    f"{name}": float(action_values[i]) for i, name in enumerate(action_names)
                 }
+                robot_action_to_send = robot_action_processor((act_processed_policy, obs))
+                if isinstance(robot_action_to_send, dict):
+                    endpose_cmd = _ee_action_to_crp_endpose_list(robot_action_to_send)
+                else:
+                    endpose_cmd = [float(x) for x in robot_action_to_send]
+                robot.send_gp_endpose(trajectory_processor, endpose_cmd)
+                action_values = act_processed_policy
+            elif teleop is not None:
+                act = teleop.get_action()
+                act_processed = teleop_action_processor((act, obs))
 
-            observation_frame = build_dataset_frame(dataset.features, obs, prefix="observation")
-            action_frame = build_dataset_frame(dataset.features, crp_arm_joint_values, prefix=ACTION)
-            frame: dict[str, Any] = {**observation_frame, **action_frame, "task": single_task}
-            if record_subtask and subtask_state is not None:
-                frame[SUBTASK] = subtask_state.get("current_subtask", "")
-            dataset.add_frame(frame)
+                clutched = float(act_processed.get(f"{aruco_mapper.config.arm}_clutch", 0.0)) > 0.5
+                if clutched and not was_clutch:
+                    engage_pose = list(robot.get_current_endpose())
+                    aruco_mapper.on_clutch_engage(engage_pose)
+                    if gp_streamer is not None:
+                        ee_hold, got_hold = gp_streamer.latest_cmd
+                        gp_streamer.snap(engage_pose, got_hold)
+                was_clutch = clutched
 
-        if display_data:
-            log_rerun_data(observation=obs, action=action_values if isinstance(action_values, dict) else {})
+                ee6, got0, _ = aruco_mapper.step(act_processed)
+                if gp_streamer is not None:
+                    gp_streamer.set_sample(ee6, got0)
+                    cmd_ee, cmd_got = gp_streamer.latest_cmd
+                    action_values = aruco_action_to_ee_dict(cmd_ee, cmd_got)
+                else:
+                    ee_dict = aruco_action_to_ee_dict(ee6, got0)
+                    robot_action_to_send = robot_action_processor((ee_dict, obs))
+                    endpose_cmd = _ee_action_to_crp_endpose_list(
+                        robot_action_to_send if isinstance(robot_action_to_send, dict) else ee_dict
+                    )
+                    robot.send_gp_endpose(trajectory_processor, endpose_cmd)
+                    robot.set_GOT(0, got0)
+                    action_values = ee_dict
+            else:
+                logging.info("No policy or teleoperator; skipping action.")
+                continue
 
-        dt = time.perf_counter() - start_loop_t
-        precise_sleep(max(0.0, 1.0 / fps - dt))
-        timestamp = time.perf_counter() - start_episode_t
+            if dataset is not None:
+                joint_snapshot = {
+                    k.removesuffix(".pos"): float(v)
+                    for k, v in obs.items()
+                    if k.endswith(".pos") and isinstance(v, (int, float))
+                }
+                crp_arm_joint_values = _action_values_for_dataset_from_crp_joints(dataset, joint_snapshot)
+                action_names_ds = list((dataset.features.get("action") or {}).get("names") or [])
+                if "gripper.pos" in action_names_ds and isinstance(action_values, dict) and "gripper.pos" in action_values:
+                    crp_arm_joint_values = {
+                        **crp_arm_joint_values,
+                        "gripper.pos": float(action_values["gripper.pos"]),
+                    }
+
+                observation_frame = build_dataset_frame(dataset.features, obs, prefix="observation")
+                action_frame = build_dataset_frame(dataset.features, crp_arm_joint_values, prefix=ACTION)
+                frame: dict[str, Any] = {**observation_frame, **action_frame, "task": single_task}
+                if record_subtask and subtask_state is not None:
+                    frame[SUBTASK] = subtask_state.get("current_subtask", "")
+                dataset.add_frame(frame)
+
+            if display_data:
+                log_rerun_data(observation=obs, action=action_values if isinstance(action_values, dict) else {})
+
+            dt = time.perf_counter() - start_loop_t
+            precise_sleep(max(0.0, 1.0 / fps - dt))
+            timestamp = time.perf_counter() - start_episode_t
+    finally:
+        if gp_streamer is not None:
+            gp_streamer.stop()
 
 
 @parser.wrap()
@@ -543,6 +585,10 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 display_data=cfg.display_data,
                 trajectory_processor=trajectory_processor,
                 aruco_mapper=mapper,
+                aruco_gp_stream_hz=cfg.aruco_gp_stream_hz,
+                aruco_gp_segment_s=cfg.aruco_gp_segment_s,
+                aruco_gp_target_lpf=cfg.aruco_gp_target_lpf,
+                aruco_gp_gripper_lpf=cfg.aruco_gp_gripper_lpf,
             )
 
             if not events["stop_recording"] and (
