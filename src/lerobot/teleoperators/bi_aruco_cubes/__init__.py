@@ -11,7 +11,7 @@
 # Unless required by applicable law or governing permissions and
 # limitations under the License.
 
-from .aruco_gp_streamer import ArucoCrpGpStreamer
+from .aruco_gp_streamer import ArucoCrpGpStreamer, ArucoGpInterpolator
 from .bi_aruco_cubes import BiArucoCubes
 from .bi_aruco_crp_mapper import ArucoCrpEeMapConfig, ArucoCrpEeMapper, aruco_action_to_ee_dict
 from .config_bi_aruco_cubes import BiArucoCubesConfig
@@ -21,6 +21,7 @@ __all__ = [
     "ArucoCrpEeMapConfig",
     "ArucoCrpEeMapper",
     "ArucoCrpGpStreamer",
+    "ArucoGpInterpolator",
     "BiArucoCubes",
     "BiArucoCubesConfig",
     "aruco_action_to_ee_dict",

@@ -361,7 +361,19 @@ class BiArucoCubes(Teleoperator):
     @check_if_not_connected
     def get_action(self) -> dict[str, float]:
         assert self.camera is not None
-        frame = self.camera.read()
+        # Prefer short async_read over blocking read(): paces to camera FPS when healthy,
+        # but fails fast (~camera_frame_timeout_ms) if the pipeline stalls so callers
+        # (e.g. record track worker) can still process pause/reset and keep last targets.
+        try:
+            frame = self.camera.async_read(timeout_ms=float(self.config.camera_frame_timeout_ms))
+        except TimeoutError:
+            logger.debug(
+                "%s camera frame timeout (%.0f ms); holding last action",
+                self,
+                float(self.config.camera_frame_timeout_ms),
+            )
+            return {k: float(v) for k, v in self._last_action.items()}
+
         frame_bgr = self._frame_to_bgr(frame)
         self._ensure_intrinsics(frame_bgr)
         assert self._camera_matrix is not None

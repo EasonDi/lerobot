@@ -63,8 +63,9 @@ class BiArucoCubesConfig(TeleoperatorConfig):
 
     # Origin hold (fixed camera): lock when clear, reuse when occluded.
     hold_origin: bool = True
-    origin_min_side_px: float = 40.0
-    origin_max_reproj_err_px: float = 3.0
+    # Looser than early defaults so distant / slightly oblique ID0 can lock.
+    origin_min_side_px: float = 25.0
+    origin_max_reproj_err_px: float = 5.0
 
     # Cube anti-occlusion: unified PnP + optical-flow hold + template match.
     cube_max_reproj_err_px: float = 4.0
@@ -125,6 +126,10 @@ class BiArucoCubesConfig(TeleoperatorConfig):
     # Output scales for deltas (meters / degrees → teleop units).
     position_scale: float = 1.0
     yaw_scale: float = 1.0
+
+    # Camera grab in get_action: wait briefly for a new buffered frame (async_read).
+    # Avoids Orbbec read() which clears then blocks up to ~10s on stall.
+    camera_frame_timeout_ms: float = 100.0
 
     # Draw / viz helpers
     axis_length_m: float = 0.05
